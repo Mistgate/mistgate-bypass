@@ -50,9 +50,9 @@ import (
 )
 
 // ProjectKey is the ed25519 public key (64 hex digits) that downloaded sets must be signed with.
-// It is replaced with the key of the project before release. While it is empty Open refuses every file,
-// and only the embedded set is in use.
-const ProjectKey = ""
+// The private half is kept offline by the maintainer and is in no repository. With an empty key Open refuses
+// every file, and only the embedded set is in use.
+const ProjectKey = "574c86ccf2a17d765f24bb765051df0c3b00c122f137bfe8be960acba15d3bf2"
 
 // Format version and limits. A file that goes beyond any of them is refused whole.
 const (
