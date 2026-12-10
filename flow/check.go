@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +51,10 @@ type Probe struct {
 }
 
 const (
-	checkConns = 4 // connections open at once in one Check (plan 4.4)
-	checkBatch = 3 // strategies tried at once
-	checkSure  = 2 // confirmations of the strategy that opened it first
+	checkConns   = 4 // connections open at once in one Check (plan 4.4)
+	checkWorkers = 2 // targets in work at once: with more, a short Budget would leave all of them half done
+	checkBatch   = 3 // strategies tried at once
+	checkSure    = 2 // confirmations of the strategy that opened it first
 )
 
 // Check runs the quick tier (plan 4.4) for targets on the network memory is on now, and returns what it found, in
@@ -61,7 +63,8 @@ const (
 // ladder, unless a real connection has written the part or site after the check began. Probe.Resolve and Probe.Dial
 // are required: without them Check does nothing.
 //
-// Each target is probed by its own goroutine, and the connections of all of them together are at most four. A target
+// Two targets are in work at a time, in the order of targets, service parts before own sites, so that a Budget that is
+// too short gives results for the first and none half done; the connections of all together are at most four. A target
 // goes through: the name resolves (else OutNoAddress); the ordinary connection twice at once (both open: OutSelf, both
 // cannot connect: OutAddressClosed); the strategies of the set for the part, three at a time, where the lowest one that
 // opened it is tried twice more (OutBypass if both open, else the next three); the end of the list is OutExhausted.
@@ -110,26 +113,38 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	res := make([]Found, len(targets))
 	done := make([]bool, len(targets))
 	var wg sync.WaitGroup
-	for _, j := range jobs {
+	todo := make(chan job)
+	for range checkWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fd, ok := c.run(j)
-			if !ok {
-				return
-			}
-			res[j.i], done[j.i] = fd, true
-			switch fd.Outcome {
-			case OutAddressClosed:
-				return // reported below
-			case OutSelf, OutBypass:
-				if ctx.Err() == nil {
-					f.mem.learn(nm, j.mt, fd.Strategy, since)
+			for j := range todo {
+				fd, ok := c.run(j)
+				if !ok {
+					continue
 				}
+				res[j.i], done[j.i] = fd, true
+				switch fd.Outcome {
+				case OutAddressClosed:
+					continue // reported below
+				case OutSelf, OutBypass:
+					if ctx.Err() == nil {
+						f.mem.learn(nm, j.mt, fd.Strategy, since)
+					}
+				}
+				report(fd)
 			}
-			report(fd)
 		}()
 	}
+feed:
+	for _, j := range jobs {
+		select {
+		case todo <- j:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(todo)
 	wg.Wait()
 
 	closed := 0
@@ -149,6 +164,9 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 			continue
 		}
 		if o := res[i].Outcome; o == OutAddressClosed || o == OutAllowlist {
+			if ctx.Err() != nil {
+				continue // not known to be closed or allowed-only: the check was cut short
+			}
 			report(res[i]) // held back above
 		}
 		out = append(out, res[i])
@@ -189,7 +207,7 @@ func makeJobs(set *sets.Set, country string, targets []Target) []job {
 				// ponytail: only Checks[0] is fetched; the other addresses of a part are for the deep tier. Hidden parts
 				// are not asked for: the ladder learns them.
 				u, err := url.Parse(pt.Checks[0])
-				if err != nil {
+				if err != nil || u.Port() != "" { // the port of the probe is Probe.Port: one for all
 					continue
 				}
 				j.host, j.path = strings.ToLower(u.Hostname()), u.RequestURI()
@@ -199,6 +217,8 @@ func makeJobs(set *sets.Set, country string, targets []Target) []job {
 			}
 		}
 	}
+	// Service parts first: when time is short, what the person has chosen is checked before the sites they added.
+	slices.SortStableFunc(out, func(a, b job) int { return btoi(a.mt.own) - btoi(b.mt.own) })
 	return out
 }
 
@@ -306,7 +326,7 @@ func (c *checker) allowlist() bool {
 			go func() {
 				defer wg.Done()
 				u, err := url.Parse(s)
-				if err != nil {
+				if err != nil || u.Port() != "" {
 					return
 				}
 				addrs := c.resolve(strings.ToLower(u.Hostname()))
@@ -329,4 +349,11 @@ func (c *checker) allowlist() bool {
 	go func() { defer wg.Done(); _, farConnected = probe(far) }()
 	wg.Wait()
 	return c.ctx.Err() == nil && localOpen && !farConnected
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

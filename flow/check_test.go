@@ -59,20 +59,32 @@ type chk struct {
 	resolve  func(string) ([]netip.Addr, error) // nil: the table above
 	onDial   func()                             // called at every Dial, no lock held
 	dialWait time.Duration                      // how long a Dial takes
+	inReq    int                                // requests the server is answering now
+	maxReq   int                                // the most there have been at once
+	reqPause time.Duration                      // how long the server holds a request: connections stay open for that long
 }
 
 // newChk makes the stand. quick is the list of strategies of every country of the set, h2 whether the server speaks it.
 func newChk(t *testing.T, pred dpitest.Predicate, act dpitest.Action, quick []int, h2 bool) *chk {
 	t.Helper()
 	leakCheck(t)
+	e := &chk{t: t, clk: newClock(), roots: x509.NewCertPool(), closed: map[string]bool{}}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		e.mu.Lock()
+		e.inReq++
+		e.maxReq = max(e.maxReq, e.inReq)
+		pause := e.reqPause
+		e.mu.Unlock()
+		time.Sleep(pause)
 		w.Write(bytes.Repeat([]byte("x"), 4096))
+		e.mu.Lock()
+		e.inReq--
+		e.mu.Unlock()
 	}))
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // a probe that loses leaves a handshake half done
 	srv.EnableHTTP2 = h2
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	e := &chk{t: t, clk: newClock(), roots: x509.NewCertPool(), closed: map[string]bool{}}
 	e.roots.AddCert(srv.Certificate())
 	e.flt = dpitest.New(t, srv.Listener.Addr().String(), pred, act)
 	e.mem = OpenMemory("", e.clk.Now)
@@ -104,6 +116,8 @@ func testSet(t *testing.T, quick []int) *sets.Set {
 		svcs = append(svcs, fmt.Sprintf(`{"id":%q,"name":"Service","categories":["popular"],"parts":[
 			{"id":"site","kind":"tls","domains":[%q],"checks":["https://example.com/"]}]}`, id, dom))
 	}
+	svcs = append(svcs, `{"id":"port","name":"Service","categories":["popular"],"parts":[
+		{"id":"site","kind":"tls","domains":["port.example.com"],"checks":["https://example.com:8443/"]}]}`)
 	q := strings.Trim(fmt.Sprint(quick), "[]")
 	q = strings.ReplaceAll(q, " ", ",")
 	data := fmt.Sprintf(`{"v":1,"seq":1,"date_unix":1796083200,
@@ -305,7 +319,7 @@ func TestCheckDoesNotOverwriteARealConnection(t *testing.T) {
 	}
 	// What was there before the check began is replaced.
 	e.onDial = nil
-	e.clk.Advance(time.Hour)
+	e.clk.Advance(freshFor + time.Hour)
 	if got := e.f.Check(ctx, []Target{svcSite}, e.probe()); len(got) != 1 || got[0].Outcome != OutSelf {
 		t.Fatalf("found %+v", got)
 	}
@@ -376,11 +390,13 @@ func TestCheckExhausted(t *testing.T) {
 	}
 }
 
-// 6. Six targets at once never have more than four connections: no more than four Dial at a time, and the others wait.
+// 6. Six targets never have more than four connections open: the server never answers more than four requests at once.
+// The ordinary connection is refused, so that each target goes on to a batch of three strategies, which is where
+// more than four connections could be wanted (two targets in work, three strategies each).
 func TestCheckKeepsToFourConnections(t *testing.T) {
-	e := newChk(t, dpitest.Never, dpitest.Silence, []int{3, 4, 2, 5}, false)
+	e := newChk(t, dpitest.NameInOneRecord(dpitest.OutOfBand, "example.com"), dpitest.Reset, []int{2, 6, 18}, false)
 	e.dialWait = 20 * time.Millisecond
-	e.flt.SetDelay(50 * time.Millisecond)
+	e.reqPause = 250 * time.Millisecond // a probe holds its connection while the server answers
 	var ts []Target
 	for _, id := range []string{"svc", "s2", "s3", "s4", "s5", "s6"} {
 		ts = append(ts, Target{Service: id, Part: "site"})
@@ -391,11 +407,14 @@ func TestCheckKeepsToFourConnections(t *testing.T) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.maxReq < 3 || e.maxReq > 4 { // what the server saw: open connections, not Dial calls
+		t.Errorf("most requests at a time: %d", e.maxReq)
+	}
 	if e.maxDial < 2 || e.maxDial > 4 {
 		t.Errorf("most Dial at a time: %d", e.maxDial)
 	}
-	if e.dials != 12 {
-		t.Errorf("%d dials, want 12", e.dials)
+	if e.dials != 6*7 { // each: two ordinary, three strategies, two to be sure
+		t.Errorf("%d dials, want 42", e.dials)
 	}
 }
 
@@ -530,5 +549,99 @@ func TestCheckDoesNotCreditAnotherNetwork(t *testing.T) {
 	e.mem.SetNetwork("check")
 	if pa := e.mem.Parts(); len(pa) != 0 {
 		t.Errorf("parts of the first network %+v", pa)
+	}
+}
+
+// 11. A Budget too short for the work leaves results for the targets that were reached, not none for all of them half done.
+func TestCheckShortBudgetFinishesSome(t *testing.T) {
+	e := newChk(t, dpitest.NameByAddress("example.com"), dpitest.Silence, []int{3, 4, 5}, false)
+	p := e.probe()
+	p.Try = 300 * time.Millisecond
+	p.Budget = 2400 * time.Millisecond
+	var ts []Target
+	for range 16 {
+		ts = append(ts, Target{Site: "example.com"})
+	}
+	got := e.f.Check(ctx, ts, p)
+	if len(got) < 3 {
+		t.Errorf("%d of 16 targets finished", len(got))
+	}
+	for _, f := range got {
+		if f.Outcome != OutExhausted {
+			t.Errorf("found %+v", f)
+		}
+	}
+}
+
+// 12. A real connection that confirms the strategy kept for a part after the check began is as good as one that wrote it:
+// the check does not replace it, though the value is the same and its time is not moved. A fresh strategy is not taken
+// down to "as it is" by a check either, and a strategy the watchdog has just dropped is not put back.
+func TestCheckLeavesWhatARealConnectionConfirmed(t *testing.T) {
+	pk := partKey{"svc", "site"}
+	mt := target{name: "example.com", part: pk}
+	t.Run("confirmed", func(t *testing.T) {
+		e := newChk(t, dpitest.Never, dpitest.Silence, []int{3, 4, 2, 5}, false)
+		e.mem.record(e.mem.cur, verdict{t: mt, winner: 6})
+		e.clk.Advance(10 * time.Minute)
+		e.onDial = func() {
+			e.clk.Advance(time.Second)
+			e.mem.record(e.mem.cur, verdict{t: mt, winner: 6})
+		}
+		e.f.Check(ctx, []Target{svcSite}, e.probe())
+		if pa := e.mem.Parts(); len(pa) != 1 || pa[0].Strategy != 6 {
+			t.Errorf("parts %+v", pa)
+		}
+	})
+	t.Run("fresh", func(t *testing.T) {
+		e := newChk(t, dpitest.Never, dpitest.Silence, []int{3, 4, 2, 5}, false)
+		e.mem.record(e.mem.cur, verdict{t: mt, winner: 6})
+		e.clk.Advance(time.Hour)
+		e.f.Check(ctx, []Target{svcSite}, e.probe())
+		if pa := e.mem.Parts(); len(pa) != 1 || pa[0].Strategy != 6 {
+			t.Errorf("parts %+v", pa)
+		}
+	})
+	t.Run("dropped", func(t *testing.T) {
+		e := newChk(t, dpitest.Never, dpitest.Silence, []int{3, 4, 2, 5}, false)
+		e.mem.record(e.mem.cur, verdict{t: mt, winner: 6})
+		e.clk.Advance(time.Hour)
+		e.onDial = func() {
+			e.clk.Advance(time.Second)
+			for range guardFails { // the strategy stays silent where plain answers, guardFails times
+				e.mem.record(e.mem.cur, verdict{t: mt, first: 6, src: srcPart, winner: 1})
+			}
+		}
+		got := e.f.Check(ctx, []Target{svcSite}, e.probe())
+		if len(got) != 1 || got[0].Outcome != OutSelf {
+			t.Fatalf("found %+v", got)
+		}
+		if pa := e.mem.Parts(); len(pa) != 0 {
+			t.Errorf("parts %+v", pa)
+		}
+	})
+}
+
+// 13. A check that is cut short has not found out whether a closed target is closed or allowed-only: it says nothing
+// of it, to Progress or in the result.
+func TestCheckCutShortSaysNothingOfClosedTargets(t *testing.T) {
+	e := newChk(t, dpitest.NameByAddress("example.com"), dpitest.Silence, []int{3, 4, 2, 5}, false)
+	e.closed[addrClosed] = true
+	p := e.probe()
+	p.Try = 10 * time.Second
+	pr := &progress{t: t}
+	p.Progress = pr.call
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(500*time.Millisecond, cancel)
+	got := e.f.Check(cctx, []Target{{Site: "a.example.net"}, {Site: "b.example.net"}, {Site: "example.com"}}, p)
+	if len(got) != 0 || len(pr.found) != 0 {
+		t.Errorf("found %+v, progress %v", got, pr.outcomes())
+	}
+}
+
+// 14. The port of a check address is not the probe's to choose: such a part is left out, and nothing is dialled.
+func TestCheckLeavesOutAnAddressWithAPort(t *testing.T) {
+	e := newChk(t, dpitest.Never, dpitest.Silence, []int{3, 4, 2, 5}, false)
+	if got := e.f.Check(ctx, []Target{{Service: "port", Part: "site"}}, e.probe()); got != nil || e.dials != 0 {
+		t.Errorf("found %+v after %d dials", got, e.dials)
 	}
 }
