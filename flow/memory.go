@@ -90,12 +90,13 @@ type Memory struct {
 
 type netMem struct {
 	seen   time.Time
-	wins   map[int]int      // strategy -> times it opened something in a ladder (disk)
-	winsAt time.Time        // when the wins were last written to the file (RAM)
-	parts  map[partKey]*rec // service part -> result (disk)
-	sites  map[string]*rec  // keyed hash of an own site -> result (disk)
-	names  map[string]*rec  // RAM only
-	harms  map[int]int      // RAM only: strategy -> times it lost where plain worked
+	wins   map[int]int           // strategy -> times it opened something in a ladder (disk)
+	winsAt time.Time             // when the wins were last written to the file (RAM)
+	parts  map[partKey]*rec      // service part -> result (disk)
+	sites  map[string]*rec       // keyed hash of an own site -> result (disk)
+	names  map[string]*rec       // RAM only
+	harms  map[int]int           // RAM only: strategy -> times it lost where plain worked
+	wrote  map[partKey]time.Time // RAM only: when a connection last wrote (or the watchdog dropped) a part; an own site is under {"", name}
 }
 
 // partKey names a part of a service as the set does. The zero value is "no part".
@@ -573,6 +574,7 @@ func (m *Memory) set(nm *netMem, t target, n *rec, s int, now time.Time) (change
 	stale := now.Sub(n.at) > touchEach
 	n.strategy, n.at, n.fails = s, now, 0
 	if t.own {
+		m.stamp(nm, siteStamp(t.name), now)
 		if n.site == "" {
 			n.site = m.siteKey(t.name)
 			changed = true
@@ -603,6 +605,7 @@ func (m *Memory) setPart(nm *netMem, k partKey, s int, now time.Time) (changed b
 	}
 	changed = p.strategy != s
 	p.strategy, p.fails = s, 0
+	m.stamp(nm, k, now)
 	if changed || now.Sub(p.at) > touchEach {
 		p.at = now
 		m.dirty = true
@@ -624,6 +627,11 @@ func (m *Memory) lose(nm *netMem, v verdict) (dropped int) {
 	}
 	if d.fails++; d.fails < guardFails {
 		return 0
+	}
+	if v.src == srcPart {
+		m.stamp(nm, v.t.part, m.now())
+	} else if d.site != "" {
+		m.stamp(nm, siteStamp(v.t.name), m.now())
 	}
 	if v.src == srcPart {
 		delete(nm.parts, v.t.part)
@@ -910,8 +918,10 @@ func (m *Memory) begin() (*netMem, time.Time) {
 }
 
 // learn keeps what a check found for a service part or an own site as the result a connection would have left, so that
-// the ladder starts from it. A result that a real connection has written since the check began (since) is left alone:
-// a connection that was made is a better witness than a probe. Nothing else is touched: no win, no harm, no mark.
+// the ladder starts from it. What a real connection has written since the check began (since: a result, a confirmation
+// of the same one, or the watchdog dropping it) is left alone: a connection that was made is a better witness than a
+// probe. A part that has a fresh strategy is not taken down to "opens as it is" by a check, as a win does not take it.
+// Nothing else is touched: no win, no harm, no mark.
 func (m *Memory) learn(nm *netMem, t target, s int, since time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -920,12 +930,30 @@ func (m *Memory) learn(nm *netMem, t target, s int, since time.Time) {
 	}
 	now := m.now()
 	if t.part.ok() {
-		if p := nm.parts[t.part]; p == nil || !p.at.After(since) {
-			m.setPart(nm, t.part, s, now)
+		p := nm.parts[t.part]
+		if nm.wrote[t.part].After(since) || (s == 1 && p != nil && p.strategy > 1 && now.Sub(p.at) <= freshFor) {
+			return
 		}
+		m.setPart(nm, t.part, s, now)
 		return
 	}
-	if n := m.nameRec(nm, t); !n.at.After(since) {
-		m.set(nm, t, n, s, now)
+	if !nm.wrote[siteStamp(t.name)].After(since) {
+		m.set(nm, t, m.nameRec(nm, t), s, now)
 	}
+}
+
+// stamp notes the time of a write to the result of k, for learn. The table is kept to the size of the others.
+func (m *Memory) stamp(nm *netMem, k partKey, now time.Time) {
+	if _, ok := nm.wrote[k]; !ok && len(nm.wrote) >= maxNames {
+		return
+	}
+	if nm.wrote == nil {
+		nm.wrote = map[partKey]time.Time{}
+	}
+	nm.wrote[k] = now
+}
+
+// siteStamp is where an own site is in wrote: under no service.
+func siteStamp(name string) partKey {
+	return partKey{part: strings.ToLower(strings.TrimSuffix(name, "."))}
 }
