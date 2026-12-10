@@ -1,0 +1,332 @@
+package flow
+
+import (
+	"context"
+	"crypto/x509"
+	"net"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mistgate/mistgate-bypass/dpi"
+	"github.com/mistgate/mistgate-bypass/sets"
+)
+
+// A Target is what one check is about: a part of a service of the set, or one of the user's own sites.
+type Target struct {
+	Service, Part string // a part of a service (kind tls)
+	Site          string // or an own site: https://<site>/ is fetched
+}
+
+// Outcomes of a check. Codes, for the window and for counting; they carry no name or address.
+const (
+	OutSelf          = "self"           // the ordinary connection opened it, twice
+	OutBypass        = "bypass"         // a strategy opened it, three times of three
+	OutAddressClosed = "address_closed" // no connection could be made, at both attempts
+	OutAllowlist     = "allowlist"      // every target closed, the country's control opens, the foreign ones do not
+	OutExhausted     = "exhausted"      // connected, and nothing of the quick list was answered
+	OutNoAddress     = "no_address"     // the name did not resolve
+)
+
+// Found is the result for one target.
+type Found struct {
+	Target
+	Outcome  string
+	Strategy int // OutBypass: the strategy; OutSelf: 1; else 0
+	At       time.Time
+}
+
+// Probe is what Check needs from the caller.
+type Probe struct {
+	Resolve  func(ctx context.Context, host string) ([]netip.Addr, error)
+	Dial     func(ctx context.Context, to netip.AddrPort) (*net.TCPConn, error) // bound to the right interface
+	Roots    *x509.CertPool                                                     // nil: the system's
+	Progress func(Found)                                                        // after each target, one call at a time, must not block
+	Port     int                                                                // 0: 443 (tests)
+	Try      time.Duration                                                      // 0: 4 s for one fetch (dial, handshake, answer)
+	Budget   time.Duration                                                      // 0: 90 s for the whole check; targets not done by then are left out
+}
+
+const (
+	checkConns = 4 // connections open at once in one Check (plan 4.4)
+	checkBatch = 3 // strategies tried at once
+	checkSure  = 2 // confirmations of the strategy that opened it first
+)
+
+// Check runs the quick tier (plan 4.4) for targets on the network memory is on now, and returns what it found, in
+// the order of targets; a target it did not finish (ctx, Budget) is left out, and so is one the set does not know,
+// whose part is not an ordinary TLS part or has no address to check. What it finds is kept in Memory as a hint for the
+// ladder, unless a real connection has written the part or site after the check began. Probe.Resolve and Probe.Dial
+// are required: without them Check does nothing.
+//
+// Each target is probed by its own goroutine, and the connections of all of them together are at most four. A target
+// goes through: the name resolves (else OutNoAddress); the ordinary connection twice at once (both open: OutSelf, both
+// cannot connect: OutAddressClosed); the strategies of the set for the part, three at a time, where the lowest one that
+// opened it is tried twice more (OutBypass if both open, else the next three); the end of the list is OutExhausted.
+// When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the
+// world, they are fetched: if the country's opens and no other connects, the network allows only what is listed and
+// every target is OutAllowlist.
+//
+// It makes real connections to the names of the targets with a ClientHello cut as the strategies say: it is for a
+// person who has asked for it, and for a network that is new. Progress hears of the targets that closed after all
+// the others have ended, because a closed target is not known to be closed or allowed-only before that.
+func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
+	if p.Resolve == nil || p.Dial == nil {
+		return nil
+	}
+	nm, since := f.mem.begin()
+	if nm == nil {
+		return nil
+	}
+	set, country := f.set(), f.country()
+	jobs := makeJobs(set, country, targets)
+	if len(jobs) == 0 {
+		return nil
+	}
+	if p.Budget <= 0 {
+		p.Budget = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.Budget)
+	defer cancel()
+	c := &checker{ctx: ctx, p: p, set: set, country: country, fetcher: fetcher{
+		f: f, dial: p.Dial, roots: p.Roots, port: 443, try: p.Try, sem: make(chan struct{}, checkConns)}}
+	if p.Port > 0 {
+		c.port = uint16(p.Port)
+	}
+	if c.try <= 0 {
+		c.try = 4 * time.Second
+	}
+
+	var pmu sync.Mutex
+	report := func(fd Found) {
+		if p.Progress != nil {
+			pmu.Lock()
+			defer pmu.Unlock()
+			p.Progress(fd)
+		}
+	}
+	res := make([]Found, len(targets))
+	done := make([]bool, len(targets))
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fd, ok := c.run(j)
+			if !ok {
+				return
+			}
+			res[j.i], done[j.i] = fd, true
+			switch fd.Outcome {
+			case OutAddressClosed:
+				return // reported below
+			case OutSelf, OutBypass:
+				if ctx.Err() == nil {
+					f.mem.learn(nm, j.mt, fd.Strategy, since)
+				}
+			}
+			report(fd)
+		}()
+	}
+	wg.Wait()
+
+	closed := 0
+	for _, j := range jobs {
+		if done[j.i] && res[j.i].Outcome == OutAddressClosed {
+			closed++
+		}
+	}
+	if closed == len(jobs) && ctx.Err() == nil && c.allowlist() {
+		for _, j := range jobs {
+			res[j.i].Outcome = OutAllowlist
+		}
+	}
+	var out []Found
+	for i := range targets {
+		if !done[i] {
+			continue
+		}
+		if o := res[i].Outcome; o == OutAddressClosed || o == OutAllowlist {
+			report(res[i]) // held back above
+		}
+		out = append(out, res[i])
+	}
+	return out
+}
+
+// job is a target made ready: where it is fetched from, what memory knows it as, what to try.
+type job struct {
+	i          int // place in targets
+	t          Target
+	mt         target
+	host, path string
+	cands      []dpi.Strategy // shared with the set: read only
+}
+
+func makeJobs(set *sets.Set, country string, targets []Target) []job {
+	var out []job
+	for i, t := range targets {
+		j := job{i: i, t: t, path: "/"}
+		if t.Site != "" {
+			j.host = strings.ToLower(strings.TrimSuffix(t.Site, "."))
+			j.mt = target{name: j.host, own: true}
+			j.cands = set.Site(country)
+			out = append(out, j)
+			continue
+		}
+		for si := range set.Services {
+			sv := &set.Services[si]
+			if sv.ID != t.Service {
+				continue
+			}
+			for pi := range sv.Parts {
+				pt := &sv.Parts[pi]
+				if pt.ID != t.Part || pt.Kind != sets.KindTLS || pt.Hidden || len(pt.Checks) == 0 {
+					continue
+				}
+				// ponytail: only Checks[0] is fetched; the other addresses of a part are for the deep tier. Hidden parts
+				// are not asked for: the ladder learns them.
+				u, err := url.Parse(pt.Checks[0])
+				if err != nil {
+					continue
+				}
+				j.host, j.path = strings.ToLower(u.Hostname()), u.RequestURI()
+				j.mt = target{name: j.host, part: partKey{sv.ID, pt.ID}}
+				j.cands = set.Candidates(country, sets.Match{Service: sv, Part: pt})
+				out = append(out, j)
+			}
+		}
+	}
+	return out
+}
+
+// checker is the state of one Check.
+type checker struct {
+	fetcher
+	ctx     context.Context
+	p       Probe
+	set     *sets.Set
+	country string
+}
+
+// resolve gives the first two addresses of host, IPv4 first; none when it does not resolve.
+func (c *checker) resolve(host string) []netip.Addr {
+	all, err := c.p.Resolve(c.ctx, host)
+	if err != nil {
+		return nil // the error may hold the name or an address of the resolver
+	}
+	var v4, v6 []netip.Addr
+	for _, a := range all {
+		if a = a.Unmap(); a.Is4() {
+			v4 = append(v4, a)
+		} else if a.IsValid() {
+			v6 = append(v6, a)
+		}
+	}
+	return append(v4, v6...)[:min(2, len(v4)+len(v6))]
+}
+
+// run is the quick tier for one target. ok is false when the context ended before it was settled.
+func (c *checker) run(j job) (fd Found, ok bool) {
+	found := func(outcome string, strategy int) (Found, bool) {
+		return Found{Target: j.t, Outcome: outcome, Strategy: strategy, At: c.f.mem.now()}, c.ctx.Err() == nil
+	}
+	addrs := c.resolve(j.host)
+	if c.ctx.Err() != nil {
+		return Found{}, false
+	}
+	if len(addrs) == 0 {
+		return found(OutNoAddress, 0)
+	}
+
+	var opened, connected [2]bool
+	var wg sync.WaitGroup
+	for i := range opened {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			opened[i], connected[i] = c.fetch(c.ctx, j.host, j.path, addrs, plain())
+		}()
+	}
+	wg.Wait()
+	switch {
+	case c.ctx.Err() != nil:
+		return Found{}, false
+	case opened[0] && opened[1]:
+		return found(OutSelf, 1)
+	case !connected[0] && !connected[1]:
+		return found(OutAddressClosed, 0)
+	}
+
+	for from := 0; from < len(j.cands) && c.ctx.Err() == nil; from += checkBatch {
+		batch := j.cands[from:min(from+checkBatch, len(j.cands))]
+		wins := make([]bool, len(batch))
+		for i, s := range batch {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				wins[i], _ = c.fetch(c.ctx, j.host, j.path, addrs, s)
+			}()
+		}
+		wg.Wait()
+		for i, s := range batch {
+			if !wins[i] {
+				continue
+			}
+			sure := true
+			for k := 0; k < checkSure && sure; k++ {
+				sure, _ = c.fetch(c.ctx, j.host, j.path, addrs, s)
+			}
+			if sure {
+				return found(OutBypass, s.Num)
+			}
+			break // only the first one that opened it is asked to prove it
+		}
+	}
+	if c.ctx.Err() != nil {
+		return Found{}, false
+	}
+	return found(OutExhausted, 0)
+}
+
+// allowlist says whether the network lets through only what it lists: the controls of the country open, and no
+// control of the rest of the world even connects. Asked only when every target has been found closed.
+func (c *checker) allowlist() bool {
+	local, far := c.set.Controls[c.country], c.set.Controls["*"]
+	if c.country == "*" || len(local) == 0 || len(far) == 0 {
+		return false
+	}
+	probe := func(urls []string) (opened, connected bool) {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, s := range urls {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				u, err := url.Parse(s)
+				if err != nil {
+					return
+				}
+				addrs := c.resolve(strings.ToLower(u.Hostname()))
+				if len(addrs) == 0 {
+					return
+				}
+				o, k := c.fetch(c.ctx, strings.ToLower(u.Hostname()), u.RequestURI(), addrs, plain())
+				mu.Lock()
+				opened, connected = opened || o, connected || k
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		return
+	}
+	var localOpen, farConnected bool
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); localOpen, _ = probe(local) }()
+	go func() { defer wg.Done(); _, farConnected = probe(far) }()
+	wg.Wait()
+	return c.ctx.Err() == nil && localOpen && !farConnected
+}
