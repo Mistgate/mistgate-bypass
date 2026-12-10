@@ -14,7 +14,11 @@ a remote server, and a probe that measures which of them work on a given network
 - `flow/` — the ladder a new TLS connection climbs: the ordinary connection first, then, if the server stays silent, the
   strategies one after the other beside it, the first connection that is answered kept; single-flight per name, the
   memory of what each network has taught (in RAM, and on disk without the names of other people's sites), and the
-  events that tell a window what opened by what. Tested against `dpitest`.
+  events that tell a window what opened by what. `Flows.Check` is the quick check made on request: for a list of
+  service parts and own sites it loads the page with a browser-like (uTLS) hello, at most four connections at a time,
+  and says for each whether it opens as it is, opens with a strategy of the set, has a closed address, is closed
+  with only a country's own sites allowed, or has nothing that helps; what it finds is kept in the memory as the
+  ladder's first guess. Tested against `dpitest`.
 - `cmd/mgprobe/` — the probe: one Windows program, no installation and no administrator rights. It makes outgoing
   connections only, changes nothing on the machine and writes `mgprobe-report.txt` beside itself. The report carries no
   computer or user name, no local or public address of the user, no adapter or Wi-Fi names.

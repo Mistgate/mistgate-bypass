@@ -897,3 +897,35 @@ func writeAtomic(path string, data []byte) error {
 	}
 	return err
 }
+
+// begin is where a check starts: the network it is on and the time, or nil when the network is not known yet (nothing
+// is learnt then, so there is nothing to check for).
+func (m *Memory) begin() (*netMem, time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.curKey == "" {
+		return nil, time.Time{}
+	}
+	return m.cur, m.now()
+}
+
+// learn keeps what a check found for a service part or an own site as the result a connection would have left, so that
+// the ladder starts from it. A result that a real connection has written since the check began (since) is left alone:
+// a connection that was made is a better witness than a probe. Nothing else is touched: no win, no harm, no mark.
+func (m *Memory) learn(nm *netMem, t target, s int, since time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if nm != m.cur || m.curKey == "" {
+		return // the network has changed since the check began
+	}
+	now := m.now()
+	if t.part.ok() {
+		if p := nm.parts[t.part]; p == nil || !p.at.After(since) {
+			m.setPart(nm, t.part, s, now)
+		}
+		return
+	}
+	if n := m.nameRec(nm, t); !n.at.After(since) {
+		m.set(nm, t, n, s, now)
+	}
+}
