@@ -13,6 +13,15 @@ type Chunk struct {
 	Delay time.Duration // pause before this chunk
 	OOB   bool          // send as urgent (MSG_OOB) data
 	TTL   int           // IP TTL for this chunk; 0 keeps the connection's own
+
+	// Fake, when set, is what goes on the wire first in the place of Data, with TTL; Data itself follows as the
+	// retransmission of the same bytes of the stream. As long as Data, and only as the plan of a "fake" spec has
+	// it: the first of two chunks.
+	Fake []byte
+
+	// FakeWait is how long the decoy is given to leave before Data takes its place; 0 is the usual 5 ms. A slow
+	// card or a Wi-Fi may read the memory later than that. Only with Fake.
+	FakeWait time.Duration
 }
 
 // Plan is the ordered writes that replace the first write of a connection.
@@ -46,6 +55,10 @@ func NewStrategy(num int, name, spec string, seed int64) (Strategy, error) {
 
 // Spec is the description the strategy was built from.
 func (s Strategy) Spec() Spec { return s.spec }
+
+// Supported says whether this system can carry the strategy out. Package flow does not ask yet: it has to before a set
+// carries a "fake" strategy.
+func (s Strategy) Supported() bool { return CanFake || !s.spec.has("fake") }
 
 // Plan turns the bytes of a first write (a TLS ClientHello) into the writes to make. Input that is not a
 // ClientHello with its name inside the first record is sent as it is: a strategy cannot cut what it cannot find.

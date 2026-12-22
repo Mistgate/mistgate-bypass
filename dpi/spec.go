@@ -23,6 +23,7 @@ import (
 //	     | "oob:" i *("," i)         one urgent byte after piece i
 //	     | "delay:" ms               pause before every piece but the first
 //	     | "ttl1:" i *("," i)        pieces sent with TTL 1
+//	     | "fake:" name "," ttl      name = a host name | "stun"; see below. Only with "rec"
 //	pos  = base [("+"|"-") int]      base = "s" | "se" | "m" | "sni" | int
 //
 // s is the first byte of the host name, se the byte after its last one, m the middle of its second-level label,
@@ -31,12 +32,18 @@ import (
 // a cut keeps its place in the text however many records are added before it. Piece numbers count the pieces
 // of the stream only, urgent bytes not included. Places outside the packet are dropped, as they always were.
 // The empty spec sends the first write as it is.
+//
+// "fake" sends the first bytes of the stream twice. First goes a decoy, a ClientHello for name (or, for "stun",
+// the start of a STUN message), with a TTL meant to get past the filter on the path and die before the server.
+// TCP then retransmits the same bytes of the stream, and by then they are the real ones. A decoy that does reach
+// the server is refused by it (see fakeHello). Only some systems can send it: see CanFake.
 type Spec []item
 
 type item struct {
 	kind string
-	pos  []pos // rec, cut
-	n    []int // everything else; recmulti: 0 or 1 for "0" or "pause"
+	pos  []pos  // rec, cut
+	n    []int  // everything else; recmulti: 0 or 1 for "0" or "pause"; fake: the TTL
+	name string // fake: the host name of the decoy, or "stun"
 }
 
 type pos struct {
@@ -45,13 +52,15 @@ type pos struct {
 }
 
 // kinds in the order they are printed and applied.
-var kinds = []string{"rec", "recmulti", "cut", "eq", "labels", "oob", "delay", "ttl1"}
+var kinds = []string{"rec", "recmulti", "cut", "eq", "labels", "oob", "delay", "ttl1", "fake"}
 
 const (
 	maxNum   = 1 << 20 // bounds every number, so that sums of them cannot overflow
 	maxList  = 64
 	maxPause = 10_000 // ms; a set must not be able to hold a connection for long
 	maxSpec  = 1024
+
+	maxFakeTTL = 32 // no filter is further than this from its client
 )
 
 // ErrBadSpec is wrapped by every error ParseSpec returns.
@@ -80,6 +89,9 @@ func ParseSpec(s string) (Spec, error) {
 	sort.SliceStable(sp, func(i, j int) bool { return slices.Index(kinds, sp[i].kind) < slices.Index(kinds, sp[j].kind) })
 	if len(sp) > 1 && slices.ContainsFunc(sp, func(it item) bool { return it.kind == "recmulti" }) {
 		return nil, fmt.Errorf("%w: recmulti cannot be combined with other items", ErrBadSpec)
+	}
+	if sp.has("fake") && slices.ContainsFunc(sp, func(it item) bool { return it.kind != "rec" && it.kind != "fake" }) {
+		return nil, fmt.Errorf(`%w: fake can be combined with "rec" only`, ErrBadSpec)
 	}
 	return sp, nil
 }
@@ -112,6 +124,18 @@ func parseItem(s string) (item, error) {
 			return item{}, errors.New(`want "0" or "pause"`)
 		}
 		it.n = []int{map[string]int{"0": 0, "pause": 1}[args[0]]}
+	case "fake":
+		if len(args) != 2 || !validFakeName(args[0]) {
+			return item{}, errors.New(`want a lower-case host name or "stun", and a TTL`)
+		}
+		v, err := parseNum(args[1])
+		if err != nil {
+			return item{}, err
+		}
+		if v < 1 || v > maxFakeTTL {
+			return item{}, fmt.Errorf("want a TTL of 1 to %d", maxFakeTTL)
+		}
+		it.name, it.n = args[0], []int{v}
 	default: // eq, labels, delay, oob, ttl1: numbers
 		for _, a := range args {
 			v, err := parseNum(a)
@@ -137,6 +161,27 @@ func parseItem(s string) (item, error) {
 		}
 	}
 	return it, nil
+}
+
+// validFakeName takes "stun" and host names with at least one dot, so that a mistyped "stun" is not a name.
+func validFakeName(s string) bool {
+	if s == stunName {
+		return true
+	}
+	labels := strings.Split(s, ".")
+	if len(s) > 253 || len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if l == "" || len(l) > 63 || strings.Trim(l, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (sp Spec) has(kind string) bool {
+	return slices.ContainsFunc(sp, func(it item) bool { return it.kind == kind })
 }
 
 func parseNum(s string) (int, error) {
@@ -187,6 +232,9 @@ func (sp Spec) String() string {
 	parts := make([]string, len(sp))
 	for i, it := range sp {
 		var vals []string
+		if it.kind == "fake" {
+			vals = []string{it.name}
+		}
 		for _, p := range it.pos {
 			vals = append(vals, p.String())
 		}
@@ -228,9 +276,7 @@ func (p pos) at(h Hello) int {
 }
 
 // Experimental says whether the strategy depends on how the path treats a segment with a low TTL.
-func (sp Spec) Experimental() bool {
-	return slices.ContainsFunc(sp, func(it item) bool { return it.kind == "ttl1" })
-}
+func (sp Spec) Experimental() bool { return sp.has("ttl1") || sp.has("fake") }
 
 // plan applies the spec to a ClientHello that has been parsed as h.
 func (sp Spec) plan(b []byte, h Hello, r *rand.Rand) Plan {
@@ -247,6 +293,7 @@ func (sp Spec) plan(b []byte, h Hello, r *rand.Rand) Plan {
 	}
 	var rec, at, oob, ttl []int
 	var pause time.Duration
+	var fake item
 	for _, it := range sp {
 		var places []int
 		for _, p := range it.pos {
@@ -274,6 +321,8 @@ func (sp Spec) plan(b []byte, h Hello, r *rand.Rand) Plan {
 			oob = it.n
 		case "ttl1":
 			ttl = it.n
+		case "fake":
+			fake = it
 		}
 	}
 	data := b
@@ -283,6 +332,15 @@ func (sp Spec) plan(b []byte, h Hello, r *rand.Rand) Plan {
 		for i, o := range at {
 			at[i] = o + 5*sort.SearchInts(rec, o)
 		}
+	}
+	if fake.kind != "" {
+		// The decoy stands for the head of the stream; at least one real byte follows it, or the server's TCP
+		// has nothing that shows it a gap and the retransmission waits for a timeout.
+		d := fakeBytes(fake.name, len(data)-1)
+		if d == nil {
+			return Plan{{Data: b}} // too short to stand a decoy in: as it is
+		}
+		return Plan{{Data: data[:len(d)], Fake: d, TTL: fake.n[0]}, {Data: data[len(d):]}}
 	}
 	sort.Ints(at)
 	p := cut(data, at...)

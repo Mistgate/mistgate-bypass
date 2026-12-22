@@ -311,9 +311,12 @@ func TestErrorIsReadable(t *testing.T) {
 	}
 }
 
-// Set 3 uses only the grammar and references understood by the set 2 loader.
-// The loader and dpi grammar are unchanged since c314645; exercise the signed download path at its sequence floor.
+// Set 3 uses only the grammar and references understood by the set 2 loader; exercise the signed download path at its
+// sequence floor. "fake" is newer than that loader, which would refuse the whole set for it.
 func TestSet3AcceptedBySet2Client(t *testing.T) {
+	if strings.Contains(string(embedded), "fake:") {
+		t.Error(`the set has a "fake" strategy: clients before it cannot read the set`)
+	}
 	pub, priv := keys(t)
 	s, err := OpenWith(pub, embedded, sign(priv, string(embedded)), 2)
 	if err != nil {
