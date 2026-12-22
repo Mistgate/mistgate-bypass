@@ -68,7 +68,7 @@ func TestFollowerLeadsWhenTheLeaderIsCancelled(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 	res, err, took := l.open(ctx, "rr2.googlevideo.com")
-	if err != nil || res.Strategy != 6 || took > 900*time.Millisecond {
+	if err != nil || res.Strategy != 16 || took > 900*time.Millisecond {
 		t.Errorf("follower: strategy %d, %v after %v", res.Strategy, err, took)
 	}
 	if err := <-leader; !errors.Is(err, context.Canceled) {

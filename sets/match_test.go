@@ -165,20 +165,25 @@ func TestCandidates(t *testing.T) {
 
 func TestCandidatesOrderOfEmbedded(t *testing.T) {
 	s := Embedded()
-	// Measured: only these three open the YouTube API name in the first country; the others open the rest.
-	if got := nums(t, s, "youtubei.googleapis.com", "ru"); !eq(got, []int{16, 18, 20}) {
+	// Set 3 orders the Russian site, video and API candidates independently.
+	if got := nums(t, s, "youtubei.googleapis.com", "ru"); !eq(got, []int{16, 28, 18, 20, 27}) {
 		t.Errorf("api in ru: %v", got)
+	}
+	if got := nums(t, s, "rr1.googlevideo.com", "ru"); !eq(got, []int{16, 15, 21, 6, 8, 27, 2, 28, 25, 26, 22, 23, 24, 4, 18, 20}) {
+		t.Errorf("video in ru: %v", got)
+	}
+	if got := nums(t, s, "www.youtube.com", "ru"); !eq(got, []int{16, 15, 6, 21, 8, 27, 2, 28, 25, 26, 22, 23, 24, 18, 20}) {
+		t.Errorf("site in ru: %v", got)
 	}
 	// The first two are the ones that worked on both measured networks, so an unknown network starts with them.
 	if got := nums(t, s, "www.youtube.com", "xx"); len(got) < 2 || got[0] != 6 || got[1] != 16 {
 		t.Errorf("an unknown country starts with %v", got)
 	}
 	// What failed in a measured network is not offered first there.
+	// Two lines in Turkey are cut by different filters: 2, 8 and 15 fail on one, 7 and 10-13 on the other.
 	tr := nums(t, s, "discord.com", "tr")
-	for _, n := range tr[:3] {
-		if n == 2 || n == 8 || n == 15 {
-			t.Errorf("tr starts with %v", tr)
-		}
+	if len(tr) < 4 || !eq(tr[:4], []int{6, 16, 14, 9}) {
+		t.Errorf("tr starts with %v, not with what works on both lines", tr)
 	}
 }
 
