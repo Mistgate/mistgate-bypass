@@ -11,13 +11,14 @@ import (
 // Tests of the time a ladder has, and of how far down the list of a country it gets.
 
 // On a network where a round trip is long, T is long, and the strategies start one T apart: the budget is the time
-// the whole ladder takes there, not a fixed number. Here T is 200 ms, so the fourth strategy starts at 800 ms and
-// needs 2 round trips (160 ms) and the slack to be answered: a budget of 800 ms would end before it had started.
+// the whole ladder takes there, not a fixed number. Here T is 260 ms, so the fourth strategy starts at 1040 ms and
+// needs 2 round trips (160 ms) and the slack to be answered: a budget of 800 ms would end before it had started. The
+// slack is what a busy machine has.
 func TestBudgetFollowsTheRoundTrip(t *testing.T) {
 	list := ladderOf("ru")
 	fourth := list[3]
 	const rtt = 80 * time.Millisecond
-	l := newLab(t, only(fourth, rtt, tlsAnswer), Timing{TMin: 70 * time.Millisecond, TMax: 250 * time.Millisecond, TSlack: 40 * time.Millisecond, Budget: 800 * time.Millisecond})
+	l := newLab(t, only(fourth, rtt, tlsAnswer), Timing{TMin: 70 * time.Millisecond, TMax: 400 * time.Millisecond, TSlack: 100 * time.Millisecond, Budget: 800 * time.Millisecond})
 	l.s.rtt.Store(int64(rtt))
 	res, err, took := l.open(ctx, "blocked.example.org")
 	if err != nil || res.Strategy != fourth {

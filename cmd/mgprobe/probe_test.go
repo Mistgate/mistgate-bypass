@@ -240,11 +240,20 @@ func TestHostMatrix(t *testing.T) {
 // A host that never lets a handshake through is tried with every strategy on every face.
 func TestHostMatrixBlocked(t *testing.T) {
 	port := rawServer(t, func(c net.Conn) {
-		readHello(c)
+		// Every piece is read before the reset: a reset in the middle of a plan can fail a setsockopt on macOS, and
+		// the outcome would depend on timing.
+		buf := make([]byte, 4096)
+		for {
+			c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, err := c.Read(buf); err != nil {
+				break
+			}
+		}
 		c.(*net.TCPConn).SetLinger(0)
 		c.Close()
 	})
 	p := testProber(port, nil)
+	p.handshake = 3 * time.Second // the pauses of a strategy, then the server's quiet wait
 	res := p.hostMatrix(context.Background(), testHost, loopback)
 	if want := len(p.ladder) * len(faces); len(res) != want {
 		t.Fatalf("%d results, want %d", len(res), want)

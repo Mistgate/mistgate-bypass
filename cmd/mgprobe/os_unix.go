@@ -33,7 +33,10 @@ func osVersion() string {
 
 func setupConsole() {}
 
-func isReset(err error) bool   { return errors.Is(err, syscall.ECONNRESET) }
+// A write after the peer's reset may report a broken pipe instead: a plan of several writes meets that.
+func isReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
 func isRefused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }
 
 // listProcesses returns the program names of the running processes, without their paths.
