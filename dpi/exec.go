@@ -1,13 +1,26 @@
 package dpi
 
 import (
+	"errors"
 	"net"
+	"slices"
 	"time"
 )
 
+// ErrFakeReached is returned by Execute when the server acknowledged the decoy of a "fake" plan: its TTL is too
+// large for this path, and the connection is of no use. It is noticed only when the answer comes back within a
+// few milliseconds; further away, the server's alert ends the handshake instead.
+var ErrFakeReached = errors.New("dpi: the fake reached the server")
+
 // Execute sends a plan on a connected TCP socket: one write per chunk, no coalescing, with the pauses, TTL and
 // urgent-data flags the plan asks for. The connection's own TTL is put back before it returns.
+//
+// A plan with a Fake is supported where CanFake says so; elsewhere nothing is sent and the error is
+// errors.ErrUnsupported. It returns within a few milliseconds more than two writes take.
 func Execute(c *net.TCPConn, p Plan) (err error) {
+	if slices.ContainsFunc(p, func(ch Chunk) bool { return len(ch.Fake) > 0 }) {
+		return sendFake(c, p)
+	}
 	// Without this the stack may glue small pieces together and the cut would never reach the wire.
 	if err := c.SetNoDelay(true); err != nil {
 		return err

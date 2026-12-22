@@ -8,7 +8,9 @@
 // bytes), and the predicates work on that, as a path with a 1500-byte MTU would carry it. The filter reads the bytes
 // from the socket too, the urgent byte inline as on the wire, and fails the test if they are not the ones announced.
 // Pauses between pieces are not modelled (a filter that reassembles waits for them), and pieces sent with a low TTL
-// arrive, in order, like any other: loopback drops nothing.
+// arrive, in order, like any other: loopback drops nothing. The one exception is the decoy of a "fake" plan, which
+// means nothing if it arrives: Try leaves it off the wire and only the model has it, as a segment that the filter
+// sees and the server does not.
 package dpitest
 
 import (
@@ -20,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +39,8 @@ const mss = 1460
 type Segment struct {
 	Data   []byte
 	Urgent bool // sent with the URG flag; Data is the one urgent byte
+	Off    int  // place in the stream; it counts only in a flight that has a lost segment
+	Lost   bool // gets past the filter and not to the server: its bytes are sent again later
 }
 
 // Flight is the first flight of a connection as a path carries it: its segments, in the order they were sent.
@@ -53,10 +58,30 @@ const (
 	Inline
 )
 
+// reassembled is the segments as they make the stream up: the first copy of every place, in the order of places.
+// That is how a filter on the path puts them together, and, without the lost ones, how the server's TCP does. A
+// flight that lost nothing is its segments as they are.
+func (f Flight) reassembled(lost bool) []Segment {
+	if !slices.ContainsFunc(f.Segments, func(s Segment) bool { return s.Lost }) {
+		return f.Segments
+	}
+	var out []Segment
+	for _, s := range f.Segments {
+		if (lost || !s.Lost) && !slices.ContainsFunc(out, func(o Segment) bool { return o.Off == s.Off }) {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b Segment) int { return a.Off - b.Off })
+	return out
+}
+
+// server is the stream the server's TCP has.
+func (f Flight) server(u Urgent) []byte { return Flight{f.reassembled(false)}.stream(u) }
+
 // pieces returns the payload of each segment as the filter reads them: urgent segments are left out or kept.
 func (f Flight) pieces(u Urgent) [][]byte {
 	var out [][]byte
-	for _, s := range f.Segments {
+	for _, s := range f.reassembled(true) {
 		if !s.Urgent || u == Inline {
 			out = append(out, s.Data)
 		}
@@ -135,10 +160,24 @@ func NameInFirstSegments(n int, u Urgent, names ...string) Predicate {
 	}
 }
 
-// NameByAddress matches every connection to a name, however its first flight is cut: a block on the address, which
-// the filter knows the name stands for.
+// NameByAddress matches every connection to a name, however its first flight is cut and whatever goes ahead of it:
+// a block on the address, which the filter knows the name stands for.
 func NameByAddress(names ...string) Predicate {
-	return func(f Flight) bool { return containsName(handshake(f.stream(OutOfBand)), names) }
+	return func(f Flight) bool { return containsName(handshake(f.server(OutOfBand)), names) }
+}
+
+// FirstHello matches when a name is in the first ClientHello of the connection: a filter that puts the TCP segments
+// and the TLS records back together, drops the urgent byte, decides on the first ClientHello it sees and looks no
+// further. A connection that does not start with one is not its business. No way of cutting the real ClientHello
+// gets past it; only something else going first does.
+func FirstHello(names ...string) Predicate {
+	return func(f Flight) bool {
+		h := handshake(f.stream(OutOfBand))
+		if len(h) < 4 || h[0] != 1 {
+			return false
+		}
+		return containsName(h[:min(len(h), 4+int(h[1])<<16+int(h[2])<<8+int(h[3]))], names)
+	}
 }
 
 // handshake puts the payloads of the TLS records at the start of s together.
@@ -291,7 +330,7 @@ func (f *Filter) handle(c net.Conn) {
 		}
 		defer up.Close()
 		// The server gets what its TCP would hand up: the urgent byte does not reach it.
-		if _, err := up.Write(flight.stream(OutOfBand)); err != nil {
+		if _, err := up.Write(flight.server(OutOfBand)); err != nil {
 			return
 		}
 		go func() { io.Copy(up, c); up.Close() }()
@@ -328,7 +367,7 @@ func (f *Filter) readFlight(c net.Conn) (Flight, *announced, error) {
 	delete(f.flights, c.RemoteAddr().String())
 	f.mu.Unlock()
 	if e != nil {
-		want := e.flight.stream(Inline)
+		want := e.flight.server(Inline)
 		got := make([]byte, len(want))
 		got[0] = first[0]
 		if err := readFull(c, got[1:]); err != nil {
@@ -404,7 +443,7 @@ func (f *Filter) Try(s dpi.Strategy, cfg *tls.Config) (Outcome, error) {
 	c := cfg.Clone()
 	c.InsecureSkipVerify = true
 	c.NextProtos = []string{"http/1.1"}
-	tc := tls.Client(&announcer{Conn: dpi.FirstWrite(raw.(*net.TCPConn), s), f: f, s: s, key: key, e: e}, c)
+	tc := tls.Client(&announcer{Conn: raw, f: f, s: s, key: key, e: e}, c)
 	done := make(chan error, 1)
 	go func() { done <- request(tc) }()
 
@@ -453,9 +492,10 @@ func request(tc *tls.Conn) error {
 	return nil
 }
 
-// announcer tells the filter how the first write is about to be cut, then lets the strategy's wrapper do it.
+// announcer tells the filter how the first write is about to be cut, then sends it that way, as dpi.FirstWrite
+// does, but for the decoy.
 type announcer struct {
-	net.Conn // dpi.FirstWrite of the connection
+	net.Conn // the *net.TCPConn
 	f        *Filter
 	s        dpi.Strategy
 	key      string
@@ -464,30 +504,50 @@ type announcer struct {
 }
 
 func (a *announcer) Write(b []byte) (int, error) {
-	if !a.done {
-		a.done = true
-		a.e.flight = flightOf(a.s.Plan(b))
-		a.f.mu.Lock()
-		a.f.flights[a.key] = a.e
-		a.f.mu.Unlock()
+	if a.done {
+		return a.Conn.Write(b)
 	}
-	return a.Conn.Write(b)
+	a.done = true
+	p := a.s.Plan(b)
+	a.e.flight = flightOf(p)
+	a.f.mu.Lock()
+	a.f.flights[a.key] = a.e
+	a.f.mu.Unlock()
+	// Loopback drops nothing: a decoy sent here would reach the server, so it stays in the model.
+	for i := range p {
+		if p[i].Fake != nil {
+			p[i].Fake, p[i].TTL = nil, 0
+		}
+	}
+	if err := dpi.Execute(a.Conn.(*net.TCPConn), p); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // flightOf is how a path carries the writes of a plan: a write longer than a segment goes as several.
 func flightOf(p dpi.Plan) Flight {
 	var fl Flight
-	for _, c := range p {
-		data := bytes.Clone(c.Data) // crypto/tls reuses its buffer once the write returns
-		if c.OOB {
-			fl.Segments = append(fl.Segments, Segment{Data: data, Urgent: true})
-			continue
-		}
-		for d := data; len(d) > 0; {
-			n := min(len(d), mss)
-			fl.Segments = append(fl.Segments, Segment{Data: d[:n]})
-			d = d[n:]
+	var again []Segment // the retransmissions, after everything else
+	off := 0
+	split := func(to *[]Segment, b []byte, lost bool) {
+		data := bytes.Clone(b) // crypto/tls reuses its buffer once the write returns
+		for at := 0; at < len(data); at += mss {
+			*to = append(*to, Segment{Data: data[at:min(at+mss, len(data))], Off: off + at, Lost: lost})
 		}
 	}
+	for _, c := range p {
+		switch {
+		case c.OOB:
+			fl.Segments = append(fl.Segments, Segment{Data: bytes.Clone(c.Data), Urgent: true, Off: off})
+		case c.Fake != nil:
+			split(&fl.Segments, c.Fake, true)
+			split(&again, c.Data, false)
+		default:
+			split(&fl.Segments, c.Data, false)
+		}
+		off += len(c.Data)
+	}
+	fl.Segments = append(fl.Segments, again...)
 	return fl
 }

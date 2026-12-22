@@ -4,8 +4,10 @@ Connection strategies that let a client reach a service whose first packet a mid
 a remote server, and a probe that measures which of them work on a given network.
 
 - `dpi/` — the library: parsing of a TLS ClientHello, the ladder of strategies that cut and order its first bytes on
-  an ordinary socket, the wrapper that applies one to a connection, decoy datagrams before the first UDP packet.
-  Standard library and `golang.org/x/sys` only.
+  an ordinary socket, the wrapper that applies one to a connection, decoy datagrams before the first UDP packet, and,
+  on Windows, a decoy ClientHello sent ahead of the real one in the same TCP stream (`fake:`; no strategy of the
+  embedded set uses it yet). Standard library and `golang.org/x/sys` only.
+- `cmd/fakelab/` — the stand for that decoy, against a far side in WSL2 that loses it: `stand.ps1`, before a release.
 - `dpitest/` — a stand-in for the filter of a network, for tests: a TCP proxy on loopback that drops a connection when its
   first flight matches a predicate (the name whole in one segment, or in one TLS record, or in the first two segments,
   a block on the address), so that a test can ask which strategies get through. Standard library only.

@@ -1,1 +1,2 @@
 sets/bypass.json -text
+cmd/fakelab/*.sh text eol=lf

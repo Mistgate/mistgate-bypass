@@ -78,6 +78,8 @@ func TestSpecRoundTrip(t *testing.T) {
 		"cut:se-5,5+3,sni+4,s+020": "cut:se-5,8,sni+4,s+20",
 		"rec:m,s+1;cut:0":          "rec:m,s+1; cut:0",
 		"recmulti: pause":          "recmulti:pause",
+		"fake:stun , 004 ; rec: m": "rec:m; fake:stun,4",
+		"fake: docs.example.net,8": "fake:docs.example.net,8",
 		"eq:5;oob:0;ttl1:0":        "eq:5; oob:0; ttl1:0",
 	} {
 		sp, err := ParseSpec(in)
@@ -99,6 +101,9 @@ func TestSpecRejectsRubbish(t *testing.T) {
 		"cut:1;;oob:0", ";", "cut:1;", ":1", "rec:m;rec:s", "recmulti:1", "recmulti:0; cut:1", "cut:1; recmulti:pause",
 		"eq:0", "eq:65", "eq:1,2", "eq:", "labels:", "labels:10001", "delay:-5", "delay:1,2", "oob:-1", "oob:", "ttl1:s",
 		"cut:99999999999999999999", "cut:" + strings.Repeat("1,", 100) + "1", strings.Repeat("cut:1;", 300), "cut:1\x00",
+		"fake:", "fake:sferum.ru", "fake:sferum.ru,0", "fake:sferum.ru,33", "fake:sferum.ru,4,5", "fake:sferum.ru,auto",
+		"fake:stub,4", "fake:Sferum.ru,4", "fake:a..b,4", "fake:.ru,4", "fake:" + strings.Repeat("a", 64) + ".ru,4",
+		"fake:a.ru,4; cut:1", "fake:a.ru,4; ttl1:0", "fake:a.ru,4; fake:stun,4", "recmulti:0; fake:stun,4",
 	} {
 		sp, err := ParseSpec(in)
 		if err == nil || !errors.Is(err, ErrBadSpec) || sp != nil {
@@ -185,7 +190,8 @@ func FuzzSpec(f *testing.F) {
 	for _, e := range ladder {
 		f.Add(e.spec)
 	}
-	for _, s := range []string{"rec:s,m,se; cut:sni+1,s; eq:3; labels:1; delay:2", "cut:s+-1", "rec:5,6,7", "oob:0,0,1000000"} {
+	for _, s := range []string{"rec:s,m,se; cut:sni+1,s; eq:3; labels:1; delay:2", "cut:s+-1", "rec:5,6,7", "oob:0,0,1000000",
+		"fake:docs.example.net,4", "rec:m; fake:stun,2", "fake:a.b,32", "fake:stun,0"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -202,7 +208,12 @@ func FuzzSpec(f *testing.F) {
 			t.Fatalf("%q: stream of %d bytes from a hello of %d", in, len(stream), len(hello))
 		}
 		for _, c := range p {
-			if len(c.Data) == 0 || c.Delay < 0 || c.Delay > maxPause*time.Millisecond || c.TTL < 0 || c.TTL > 1 {
+			maxTTL := 1
+			if c.Fake != nil {
+				maxTTL = maxFakeTTL
+			}
+			if len(c.Data) == 0 || c.Delay < 0 || c.Delay > maxPause*time.Millisecond || c.TTL < 0 || c.TTL > maxTTL ||
+				(c.Fake != nil && len(c.Fake) != len(c.Data)) {
 				t.Fatalf("%q: bad chunk %+v", in, c)
 			}
 		}
