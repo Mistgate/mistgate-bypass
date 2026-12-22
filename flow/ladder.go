@@ -85,9 +85,9 @@ func (f *Flows) won(q *request, num int, ladder, follower bool) {
 	}
 }
 
-// failed records a ladder that found nothing.
-func (f *Flows) failed(q *request, launched int) {
-	ch := f.mem.record(q.nm, verdict{t: q.t, first: q.first.Num, src: q.h.src, pause: f.tm.DeadFor, addr: q.addr, launched: launched})
+// failed records a ladder that found nothing; passed is how many places of the set's list it has gone through.
+func (f *Flows) failed(q *request, passed int) {
+	ch := f.mem.record(q.nm, verdict{t: q.t, first: q.first.Num, src: q.h.src, pause: f.tm.DeadFor, addr: q.addr, passed: passed})
 	f.emit(q, Event{Kind: EventFailed, Reason: ReasonNoWay})
 	if ch.broken > 0 {
 		f.emit(q, Event{Kind: EventBroken, Strategy: ch.broken})
@@ -221,52 +221,64 @@ func (f *Flows) lead(r *run, key ladderKey, l *ladder) (o outcome, err error) {
 		}
 		return
 	}
-	o, err = r.race(f.order(q, h), nil, false)
+	pending, passed := f.order(q, h)
+	o, err = r.race(pending, nil, false)
 	switch err {
 	case nil:
 		st, won = ladderWon, o.a.num
 		f.won(q, o.a.num, true, false) // before leave: whoever finds the key free finds the result
 	case ErrNoWay:
 		st = ladderFailed
-		f.failed(q, r.launched)
+		far := 0
+		if n := min(r.launched, len(passed)); n > 0 {
+			far = passed[n-1]
+		}
+		f.failed(q, far)
 	}
 	return
 }
 
 // order is the strategies a ladder tries after the first connection, in order. The ordinary connection is among
 // them when the first was a strategy; the stale one goes right after it; then the set's list for the name, the
-// strategies that have won most on this network first and the ones that lose to plain last.
-func (f *Flows) order(q *request, h hint) []dpi.Strategy {
-	var l []dpi.Strategy
-	add := func(s dpi.Strategy, ok bool) {
-		if ok && !slices.ContainsFunc(l, func(o dpi.Strategy) bool { return o.Num == s.Num }) {
-			l = append(l, s)
+// strategies that have won most on this network first and the ones that lose to plain last. What the first connection
+// has already tried is not tried again; the whole ladder is MaxAttempts long.
+//
+// passed[i] is how many places of the list are behind the ladder once it has started l[i]: none for the ones put in
+// front of the list, and a place whose strategy is in front already counts with the next one started.
+func (f *Flows) order(q *request, h hint) (l []dpi.Strategy, passed []int) {
+	add := func(s dpi.Strategy, places int) {
+		if s.Num != q.first.Num && !slices.ContainsFunc(l, func(o dpi.Strategy) bool { return o.Num == s.Num }) {
+			l, passed = append(l, s), append(passed, places)
+		}
+	}
+	front := func(num int) {
+		if s, ok := resolve(num, q.cands); ok {
+			add(s, 0)
 		}
 	}
 	if h.first > 1 {
-		add(resolve(h.first, q.cands))
+		front(h.first)
 	}
-	add(plain(), true)
+	front(1)
 	if h.stale > 1 {
-		add(resolve(h.stale, q.cands))
+		front(h.stale)
 	}
 	cands := slices.Clone(q.cands)
 	f.mem.rank(q.nm, cands)
 	// Ladders that found nothing have used up the head of the list: this one starts where they stopped, so that the
-	// strategies beyond the first MaxAttempts-1 are reached too, one ladder after the other. The ladder is measured
-	// in strategies started, the ordinary connection and the remembered ones included; the rotation is a little
-	// quick for that, and a strategy is never skipped for good.
+	// strategies beyond the first MaxAttempts-1 are reached too, one ladder after the other. What counts is the places
+	// of the list, not the strategies started: with the ordinary connection or a remembered strategy in front a ladder
+	// has room for fewer of them, and a count of everything started would jump over the same places every time.
 	// ponytail: per name, from RAM; a list kept per part and per network if names of a part should share it.
 	if len(cands) > 0 {
 		k := h.rot % len(cands)
 		cands = slices.Concat(cands[k:], cands[:k])
 	}
-	for _, s := range cands {
-		add(s, true)
+	for i, s := range cands {
+		add(s, i+1)
 	}
-	// What the first connection has already tried is not tried again; the whole ladder is MaxAttempts long.
-	l = slices.DeleteFunc(l, func(s dpi.Strategy) bool { return s.Num == q.first.Num })
-	return l[:min(len(l), f.tm.MaxAttempts-1)]
+	n := min(len(l), f.tm.MaxAttempts-1)
+	return l[:n], passed[:n]
 }
 
 // An attempt is one connection of a ladder. Its goroutine owns the reading; the Open that started it owns the

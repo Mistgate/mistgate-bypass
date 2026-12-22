@@ -114,7 +114,7 @@ type rec struct {
 
 	deadUntil, unreachUntil time.Time     // marks of a name that is down (RAM)
 	deadAddr                netip.Addr    // the address that was silent: the mark is about it (zero: any)
-	rot                     int           // strategies started by ladders that found nothing: the next one starts after them (RAM)
+	rot                     int           // places of the set's list gone through by ladders that found nothing: the next one starts after them; it outlives the marks while the network stays the same (RAM)
 	slow                    time.Duration // how long the ordinary connection took when it answered late; 0: it did not (RAM)
 	used                    time.Time     // for choosing what to forget (RAM)
 }
@@ -167,7 +167,10 @@ func (m *Memory) Salt() [32]byte {
 //
 // The caller calls it at every sign that the network may have changed (a new interface, a new address, a wake-up),
 // with the same key when the fingerprint turns out the same: that is also the moment the marks of names that were
-// found down are forgotten, because what made them down may be over (see forgetMarks).
+// found down are forgotten, because what made them down may be over (see forgetMarks). With the key that is current
+// already, the place where the next ladder of a name starts is kept: a caller that repeats the network every few
+// minutes would otherwise have each ladder start from the head of the list, and never reach the rest. Another network,
+// or "" in between, starts every name from the head again.
 //
 // The fingerprint takes seconds to make, and the connections made meanwhile are on the new network already. So the
 // caller calls SetNetwork("") at the first sign of a change, and SetNetwork(fingerprint) when it has it: "" is "the
@@ -178,6 +181,7 @@ func (m *Memory) SetNetwork(key string) (known bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	same := key != "" && key == m.curKey
 	if key != "" {
 		_, known = m.nets[key]
 	}
@@ -188,17 +192,21 @@ func (m *Memory) SetNetwork(key string) (known bool) {
 	}
 	m.curKey = key
 	m.cur.seen = m.now()
-	m.cur.forgetMarks()
+	m.cur.forgetMarks(same)
 	return known
 }
 
 // forgetMarks forgets what was found out about names being down or slow, which holds for a moment and not for a
-// network: the network came back, the interface changed, the machine woke. A name left with no result and no
-// mark is dropped, so that the table of a network that is left does not hold records for nothing.
-func (nm *netMem) forgetMarks() {
+// network: the network came back, the interface changed, the machine woke. How far down the list the ladders of a name
+// have got is not such a mark: it stays when the network is the same one, told again (same). A name left with nothing
+// is dropped, so that the table of a network that is left does not hold records for nothing.
+func (nm *netMem) forgetMarks(same bool) {
 	for k, n := range nm.names {
-		n.deadUntil, n.unreachUntil, n.deadAddr, n.rot, n.slow = time.Time{}, time.Time{}, netip.Addr{}, 0, 0
-		if n.strategy == 0 && n.site == "" {
+		n.deadUntil, n.unreachUntil, n.deadAddr, n.slow = time.Time{}, time.Time{}, netip.Addr{}, 0
+		if !same {
+			n.rot = 0
+		}
+		if n.strategy == 0 && n.site == "" && n.rot == 0 {
 			delete(nm.names, k)
 		}
 	}
@@ -340,7 +348,7 @@ func (m *Memory) hint(nm *netMem, t target) (h hint) {
 		h.unreachable = now.Before(n.unreachUntil)
 		h.dead, h.deadAddr, h.rot = now.Before(n.deadUntil), n.deadAddr, n.rot
 		h.slow = n.slow
-		marked = !n.deadUntil.IsZero() || !n.unreachUntil.IsZero()
+		marked = !n.deadUntil.IsZero() || !n.unreachUntil.IsZero() || n.rot > 0 // an answer clears all of them (win)
 	}
 	if p := nm.parts[t.part]; p != nil && t.part.ok() && p.slow > h.slow {
 		h.slow = p.slow
@@ -453,7 +461,7 @@ type verdict struct {
 	fail     failKind
 	pause    time.Duration // how long to leave a name that is down alone
 	addr     netip.Addr    // the address the ladder found silent
-	launched int           // the strategies it started after the first connection
+	passed   int           // the places of the set's list it went through
 
 	// For an answer of the ordinary connection: how long it took if later than T (slow), and whether that is known
 	// at all (slowSet): an answer in time clears what an earlier slow one wrote.
@@ -483,7 +491,7 @@ func (m *Memory) record(nm *netMem, v verdict) (ch change) {
 	default:
 		n := m.nameRec(nm, v.t)
 		n.deadUntil, n.deadAddr = now.Add(v.pause), v.addr
-		n.rot += v.launched
+		n.rot += v.passed
 	}
 	return
 }
