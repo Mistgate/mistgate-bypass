@@ -85,9 +85,9 @@ func (f *Flows) won(q *request, num int, ladder, follower bool) {
 	}
 }
 
-// failed records a ladder that found nothing; passed is how many places of the set's list it has gone through.
-func (f *Flows) failed(q *request, passed int) {
-	ch := f.mem.record(q.nm, verdict{t: q.t, first: q.first.Num, src: q.h.src, pause: f.tm.DeadFor, addr: q.addr, passed: passed})
+// failed records a ladder that found nothing; tried is the strategies it started, in order.
+func (f *Flows) failed(q *request, tried []int) {
+	ch := f.mem.record(q.nm, verdict{t: q.t, first: q.first.Num, src: q.h.src, pause: f.tm.DeadFor, addr: q.addr, tried: tried})
 	f.emit(q, Event{Kind: EventFailed, Reason: ReasonNoWay})
 	if ch.broken > 0 {
 		f.emit(q, Event{Kind: EventBroken, Strategy: ch.broken})
@@ -154,7 +154,7 @@ func (f *Flows) slow(q request, conn *net.TCPConn, silent bool) (Result, error) 
 	if !q.ladder {
 		// Nothing more to try. A name already known to be down is not marked again; any other is now.
 		if !q.h.dead {
-			f.failed(&q, 0)
+			f.failed(&q, nil)
 		}
 		if keep && silent {
 			conn.SetReadDeadline(time.Time{})
@@ -221,19 +221,14 @@ func (f *Flows) lead(r *run, key ladderKey, l *ladder) (o outcome, err error) {
 		}
 		return
 	}
-	pending, passed := f.order(q, h)
-	o, err = r.race(pending, nil, false)
+	o, err = r.race(f.order(q, h), nil, false)
 	switch err {
 	case nil:
 		st, won = ladderWon, o.a.num
 		f.won(q, o.a.num, true, false) // before leave: whoever finds the key free finds the result
 	case ErrNoWay:
 		st = ladderFailed
-		far := 0
-		if n := min(r.launched, len(passed)); n > 0 {
-			far = passed[n-1]
-		}
-		f.failed(q, far)
+		f.failed(q, r.nums)
 	}
 	return
 }
@@ -241,50 +236,40 @@ func (f *Flows) lead(r *run, key ladderKey, l *ladder) (o outcome, err error) {
 // order is the strategies a ladder tries after the first connection, in order. The ordinary connection is among
 // them when the first was a strategy; the stale one goes right after it; then the one that has won most on this
 // network, in every ladder; then the rest of the set's list for the name, the ones that have won first and the ones
-// that lose to plain last. What the first connection has already tried is not tried again; the whole ladder is
-// MaxAttempts long.
-//
-// passed[i] is how many places of the list are behind the ladder once it has started l[i]: none for the ones put in
-// front of the list, and a place whose strategy is in front already counts with the next one started.
-func (f *Flows) order(q *request, h hint) (l []dpi.Strategy, passed []int) {
-	add := func(s dpi.Strategy, places int) {
-		if s.Num != q.first.Num && !slices.ContainsFunc(l, func(o dpi.Strategy) bool { return o.Num == s.Num }) {
-			l, passed = append(l, s), append(passed, places)
-		}
-	}
-	front := func(num int) {
-		if s, ok := resolve(num, q.cands); ok {
-			add(s, 0)
+// that lose to plain last, and behind them all the ones that ladders of the name have tried. What the first connection
+// has already tried is not tried again; the whole ladder is MaxAttempts long.
+func (f *Flows) order(q *request, h hint) []dpi.Strategy {
+	var l []dpi.Strategy
+	add := func(s dpi.Strategy, ok bool) {
+		if ok && s.Num != q.first.Num && !slices.ContainsFunc(l, func(o dpi.Strategy) bool { return o.Num == s.Num }) {
+			l = append(l, s)
 		}
 	}
 	if h.first > 1 {
-		front(h.first)
+		add(resolve(h.first, q.cands))
 	}
-	front(1)
+	add(plain(), true)
 	if h.stale > 1 {
-		front(h.stale)
+		add(resolve(h.stale, q.cands))
 	}
 	cands := slices.Clone(q.cands)
-	if f.mem.rank(q.nm, cands) {
+	if f.mem.rank(q.nm, cands) && len(l)+1 < f.tm.MaxAttempts-1 {
 		// A ladder can find nothing by bad luck, a moment with no network. What works here is not made to wait then
-		// until the whole list has gone round.
-		add(cands[0], 0)
-		cands = cands[1:]
+		// until the whole list has gone round. It never takes the last place, or the others would not be tried at all.
+		add(cands[0], true)
 	}
-	// Ladders that found nothing have used up the head of the list: this one starts where they stopped, so that the
-	// strategies beyond the first MaxAttempts-1 are reached too, one ladder after the other. What counts is the places
-	// of the list, not the strategies started: with others in front of the list a ladder has room for fewer of them, and
-	// a count of everything started would jump over the same places every time.
-	// ponytail: per name, from RAM; a list kept per part and per network if names of a part should share it.
-	if len(cands) > 0 {
-		k := h.rot % len(cands)
-		cands = slices.Concat(cands[k:], cands[:k])
+	// Ladders that found nothing have used up the head of the list: this one goes on with what they have not tried, and
+	// then with what was tried longest ago, so that the strategies beyond the first MaxAttempts-1 are reached too, one
+	// ladder after the other. It goes by the strategies and not by a place in the list: what wins on the network in the
+	// meantime changes the order, and a place would then jump over some of them.
+	// ponytail: per name, from RAM; kept per part and per network if names of a part should share it.
+	slices.SortStableFunc(cands, func(a, b dpi.Strategy) int {
+		return slices.Index(h.tried, a.Num) - slices.Index(h.tried, b.Num) // -1: not tried
+	})
+	for _, s := range cands {
+		add(s, true)
 	}
-	for i, s := range cands {
-		add(s, i+1)
-	}
-	n := min(len(l), f.tm.MaxAttempts-1)
-	return l[:n], passed[:n]
+	return l[:min(len(l), f.tm.MaxAttempts-1)]
 }
 
 // An attempt is one connection of a ladder. Its goroutine owns the reading; the Open that started it owns the
@@ -335,18 +320,17 @@ type outcome struct {
 //   - finish closes every attempt but the winner and waits for all the goroutines: when Open returns there is
 //     nothing of the ladder left but the connection it hands over.
 type run struct {
-	f        *Flows
-	q        *request
-	actx     context.Context // ends the dials of the attempts when the ladder is over
-	cancel   context.CancelFunc
-	results  chan outcome
-	atts     []*attempt
-	nums     []int // strategies started, those whose connection failed at once included
-	win      *attempt
-	wg       sync.WaitGroup
-	live     int  // attempts started and not heard from
-	launched int  // strategies the ladder started after the first connection
-	keep     bool // the caller has nowhere else to send the flow: see Config.NoFallback
+	f       *Flows
+	q       *request
+	actx    context.Context // ends the dials of the attempts when the ladder is over
+	cancel  context.CancelFunc
+	results chan outcome
+	atts    []*attempt
+	nums    []int // strategies started, those whose connection failed at once included
+	win     *attempt
+	wg      sync.WaitGroup
+	live    int  // attempts started and not heard from
+	keep    bool // the caller has nowhere else to send the flow: see Config.NoFallback
 }
 
 func (r *run) finish() {
@@ -475,7 +459,6 @@ func (r *run) race(pending []dpi.Strategy, l *ladder, follower bool) (outcome, e
 		}
 		r.start(pending[0])
 		pending = pending[1:]
-		r.launched++
 		tick.Reset(q.step)
 	}
 	if len(pending) > 0 {

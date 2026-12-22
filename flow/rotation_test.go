@@ -9,8 +9,11 @@ import (
 	"github.com/mistgate/mistgate-bypass/sets"
 )
 
-// Tests of where a ladder starts in the list of the set: after the ladders before it that found nothing, for as long as
-// the network is the same one.
+// Tests of what a ladder takes from the list of the set: what the ladders of the name before it, that found nothing, have
+// not tried, for as long as the network is the same one.
+
+// patient waits long for an answer: broken connections end at once, and a busy machine does not start the next one early.
+var patient = Timing{TMin: time.Second, TMax: time.Second, Budget: 20 * time.Second}
 
 // broken answers every connection with bytes that are not TLS: each attempt ends at once, and so does the ladder.
 func broken(int) (time.Duration, []byte) { return 0, []byte("HTTP/1.1 403\r\n\r\n") }
@@ -56,7 +59,7 @@ func TestLaddersGoThroughTheWholeList(t *testing.T) {
 			{"stale, another won", best, third, true, 2},
 		} {
 			t.Run(c.list+", "+k.memory, func(t *testing.T) {
-				l := newLab(t, broken, Timing{Budget: 20 * time.Second}, func(cfg *Config) { cfg.Country = func() string { return c.country } })
+				l := newLab(t, broken, patient, func(cfg *Config) { cfg.Country = func() string { return c.country } })
 				rest := len(cands)
 				if k.won != 0 {
 					win(l.mem, target{name: "opened.example.net"}, 1, k.won, srcNone)
@@ -92,7 +95,7 @@ func TestLaddersGoThroughTheWholeList(t *testing.T) {
 // starts where the last one stopped, or the ones after the fourth would never be tried.
 func TestTheSameNetworkToldAgainKeepsThePlaceInTheList(t *testing.T) {
 	list := ladderOf("ru")
-	l := newLab(t, broken, Timing{Budget: 20 * time.Second})
+	l := newLab(t, broken, patient)
 	for i := range 3 {
 		if got, want := l.noWay("blocked.example.org"), append([]int{1}, list[4*i:4*i+4]...); !slices.Equal(got, want) {
 			t.Fatalf("ladder %d started %v, want %v", i+1, got, want)
@@ -105,7 +108,7 @@ func TestTheSameNetworkToldAgainKeepsThePlaceInTheList(t *testing.T) {
 // one has it too, and goes on with the rest of the list.
 func TestWhatHasWonHereIsInEveryLadder(t *testing.T) {
 	list := ladderOf("ru")
-	l := newLab(t, broken, Timing{Budget: 20 * time.Second})
+	l := newLab(t, broken, patient)
 	win(l.mem, target{name: "opened.example.net"}, 1, list[0], srcNone)
 	for i := range 2 {
 		if got, want := l.noWay("blocked.example.org"), append([]int{1, list[0]}, list[1+3*i:4+3*i]...); !slices.Equal(got, want) {
@@ -119,11 +122,58 @@ func TestWhatHasWonHereIsInEveryLadder(t *testing.T) {
 	}
 }
 
+// A strategy that wins on another name between two ladders changes the order of the list. What the first ladder of this
+// name has not tried still comes first in the second: nothing is jumped over.
+func TestAWinElsewhereDoesNotMakeALadderJump(t *testing.T) {
+	list := ladderOf("ru")
+	for _, c := range []struct {
+		what          string
+		before, after int // what has won on other names before the first ladder, and between the two; 0: nothing
+	}{
+		{"the first win here", 0, list[0]},
+		{"a win of one that is not tried yet", list[0], list[4]},
+		{"a win of one that is", list[0], list[1]},
+	} {
+		l := newLab(t, broken, patient)
+		if c.before != 0 {
+			win(l.mem, target{name: "a.example.net"}, 1, c.before, srcNone)
+		}
+		first := l.noWay("blocked.example.org")
+		win(l.mem, target{name: "b.example.net"}, 1, c.after, srcNone)
+		l.mem.SetNetwork("lab")
+		second := l.noWay("blocked.example.org")
+		var left []int // the head of what the first did not try
+		for _, s := range list {
+			if !slices.Contains(first, s) {
+				left = append(left, s)
+			}
+		}
+		if want := append([]int{1, list[0]}, left[:3]...); !slices.Equal(second, want) {
+			t.Errorf("%s: %v, then %v, want %v", c.what, first, second, want)
+		}
+	}
+}
+
+// Where a ladder has one place beside the ordinary connection, what has won here takes its turn like the others.
+func TestAShortLadderStillGoesThroughTheList(t *testing.T) {
+	list := ladderOf("ru")
+	short := patient
+	short.MaxAttempts = 2
+	l := newLab(t, broken, short)
+	win(l.mem, target{name: "opened.example.net"}, 1, list[0], srcNone)
+	for i := range 3 {
+		if got, want := l.noWay("blocked.example.org"), []int{1, list[i]}; !slices.Equal(got, want) {
+			t.Fatalf("ladder %d started %v, want %v", i+1, got, want)
+		}
+		l.mem.SetNetwork("lab")
+	}
+}
+
 // After another network, and after a time with none, a name starts from the best of the list again.
 func TestAnotherNetworkStartsTheListFromTheHead(t *testing.T) {
 	want := append([]int{1}, ladderOf("ru")[:4]...)
 	for _, between := range []string{"other", ""} {
-		l := newLab(t, broken, Timing{Budget: 20 * time.Second})
+		l := newLab(t, broken, patient)
 		l.noWay("blocked.example.org")
 		l.mem.SetNetwork(between)
 		l.mem.SetNetwork("lab")
@@ -141,7 +191,7 @@ func TestAnotherNetworkStartsTheListFromTheHead(t *testing.T) {
 func TestAnAnswerStartsTheListFromTheHead(t *testing.T) {
 	want := append([]int{1}, ladderOf("ru")[:4]...)
 	for _, told := range []bool{false, true} {
-		l := newLab(t, broken, Timing{Budget: 20 * time.Second})
+		l := newLab(t, broken, patient)
 		l.noWay("blocked.example.org")
 		if told {
 			l.mem.SetNetwork("lab")
