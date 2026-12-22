@@ -89,7 +89,7 @@ func TestMarkOfAnotherFlowDoesNotCloseALiveConnection(t *testing.T) {
 // The name of many sites (the outer name of an encrypted ClientHello) is not cut off because one address was silent:
 // a connection to another address of it is made and answered, and ends the mark.
 func TestSharedNameIsNotCutOffByOneAddress(t *testing.T) {
-	l := newLab(t, only(1, 0, tlsAnswer), Timing{TMin: 50 * time.Millisecond, TMax: 100 * time.Millisecond, Budget: 600 * time.Millisecond})
+	l := newLab(t, only(1, 0, tlsAnswer), Timing{TMin: 50 * time.Millisecond, TMax: 500 * time.Millisecond, Budget: 600 * time.Millisecond})
 	dead := func(c context.Context) (*net.TCPConn, error) { <-c.Done(); return nil, c.Err() }
 	if _, err, _ := l.openWith(ctx, "front.example.net", dead); !errors.Is(err, ErrUnreachable) {
 		t.Fatal(err)

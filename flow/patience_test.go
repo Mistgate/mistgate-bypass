@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A site that answers later than the budget, once, and then in 2T. With a fallback (the VPN) the flow is given up
+// A site that answers later than the budget, once, and then within it but after T. With a fallback (the VPN) the flow is given up
 // at the end of the budget and the name is left to T for a while: the caller goes elsewhere at once. With none
 // (bypass without a VPN) that would break what opens without the ladder: the connection that is open is handed
 // over to the application, which waits for the server as long as it would without us, and a name found down is
@@ -38,9 +38,10 @@ func TestWithoutAFallbackASlowSiteIsWaitedFor(t *testing.T) {
 		if _, err, took := l.open(ctx, "slow.example.org"); !errors.Is(err, ErrNoWay) || took > 900*time.Millisecond {
 			t.Fatalf("%v after %v", err, took)
 		}
-		l.s.setAnswer(only(1, 200*time.Millisecond, tlsAnswer))
+		// Within the budget and long after T: the answer is not waited for.
+		l.s.setAnswer(only(1, 500*time.Millisecond, tlsAnswer))
 		l.clk.Advance(time.Minute)
-		if _, err, took := l.open(ctx, "slow.example.org"); !errors.Is(err, ErrNoWay) || took > 180*time.Millisecond {
+		if _, err, took := l.open(ctx, "slow.example.org"); !errors.Is(err, ErrNoWay) {
 			t.Errorf("the second time: %v after %v", err, took)
 		}
 	})

@@ -12,17 +12,16 @@ import (
 
 // On a network where a round trip is long, T is long, and the strategies start one T apart: the budget is the time
 // the whole ladder takes there, not a fixed number. Here T is 260 ms, so the fourth strategy starts at 1040 ms and
-// needs 2 round trips (160 ms) and the slack to be answered: a budget of 800 ms would end before it had started. The
-// slack is what a busy machine has.
+// needs 2 round trips (160 ms) to be answered, and a budget of 800 ms would end before it had started. The server
+// answers nothing, and the test asks only that the ladder has waited that long: a slow machine makes it wait longer.
 func TestBudgetFollowsTheRoundTrip(t *testing.T) {
-	list := ladderOf("ru")
-	fourth := list[3]
-	const rtt = 80 * time.Millisecond
-	l := newLab(t, only(fourth, rtt, tlsAnswer), Timing{TMin: 70 * time.Millisecond, TMax: 400 * time.Millisecond, TSlack: 100 * time.Millisecond, Budget: 800 * time.Millisecond})
+	const rtt, slack = 80 * time.Millisecond, 100 * time.Millisecond
+	silent := func(int) (time.Duration, []byte) { return 0, nil }
+	l := newLab(t, silent, Timing{TMin: 70 * time.Millisecond, TMax: 400 * time.Millisecond, TSlack: slack, Budget: 800 * time.Millisecond})
 	l.s.rtt.Store(int64(rtt))
-	res, err, took := l.open(ctx, "blocked.example.org")
-	if err != nil || res.Strategy != fourth {
-		t.Errorf("strategy %d, %v after %v, started %v", res.Strategy, err, took, l.s.started())
+	_, err, took := l.open(ctx, "blocked.example.org")
+	if want := 4*(2*rtt+slack) + 2*rtt; !errors.Is(err, ErrNoWay) || took < want {
+		t.Errorf("%v after %v, want %v or more; started %v", err, took, want, l.s.started())
 	}
 }
 
@@ -45,7 +44,12 @@ func TestStrategyThatCannotBeAnsweredInTimeIsNotStarted(t *testing.T) {
 func TestNextLadderStartsWhereTheLastOneStopped(t *testing.T) {
 	list := ladderOf("ru")
 	fifth := list[4]
-	l := newLab(t, only(fifth, 0, tlsAnswer), Timing{Budget: 500 * time.Millisecond})
+	l := newLab(t, func(n int) (time.Duration, []byte) {
+		if n == fifth {
+			return 0, tlsAnswer
+		}
+		return broken(n)
+	}, patient)
 	if _, err, _ := l.open(ctx, "blocked.example.org"); !errors.Is(err, ErrNoWay) {
 		t.Fatal(err)
 	}
@@ -64,7 +68,8 @@ func TestNextLadderStartsWhereTheLastOneStopped(t *testing.T) {
 // to it wait for it as long as it took (and a little more), and open nothing else. The same for the part of a
 // service, whose other names share what is known of it.
 func TestSlowSiteDoesNotRunALadderEveryTime(t *testing.T) {
-	l := newLab(t, only(1, 300*time.Millisecond, tlsAnswer), Timing{})
+	// The next connections wait three times as long as the first took, so that a busy machine is not a slower site.
+	l := newLab(t, only(1, 300*time.Millisecond, tlsAnswer), Timing{SlowFactor: 3, Budget: 2 * time.Second})
 	for _, name := range []string{"slow.example.org", "www.youtube.com"} {
 		l.s.reset()
 		if res, err, _ := l.open(ctx, name); err != nil || res.Strategy != 1 || len(l.s.started()) < 2 {

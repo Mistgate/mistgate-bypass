@@ -169,8 +169,8 @@ func (m *Memory) Salt() [32]byte {
 // with the same key when the fingerprint turns out the same: that is also the moment the marks of names that were
 // found down are forgotten, because what made them down may be over (see forgetMarks). With the key that is current
 // already, what the ladders of a name have tried is kept: a caller that repeats the network every few minutes would
-// otherwise have each ladder start from the head of the list, and never reach the rest. Another network,
-// or "" in between, starts every name from the head again.
+// otherwise have each ladder start from the head of the list, and never reach the rest. Another network, or "" in
+// between, starts every name from the head again.
 //
 // The fingerprint takes seconds to make, and the connections made meanwhile are on the new network already. So the
 // caller calls SetNetwork("") at the first sign of a change, and SetNetwork(fingerprint) when it has it: "" is "the
@@ -198,7 +198,8 @@ func (m *Memory) SetNetwork(key string) (known bool) {
 
 // forgetMarks forgets what was found out about names being down or slow, which holds for a moment and not for a
 // network: the network came back, the interface changed, the machine woke. What the ladders of a name have tried is not
-// such a mark: it stays when the network is the same one, told again (same). A name left with nothing is dropped, so that the table of a network that is left does not hold records for nothing.
+// such a mark: it stays when the network is the same one, told again (same). A name left with nothing is dropped, so
+// that the table of a network that is left does not hold records for nothing.
 func (nm *netMem) forgetMarks(same bool) {
 	for k, n := range nm.names {
 		n.deadUntil, n.unreachUntil, n.deadAddr, n.slow = time.Time{}, time.Time{}, netip.Addr{}, 0

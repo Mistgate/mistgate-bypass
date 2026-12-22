@@ -235,9 +235,9 @@ func (f *Flows) lead(r *run, key ladderKey, l *ladder) (o outcome, err error) {
 
 // order is the strategies a ladder tries after the first connection, in order. The ordinary connection is among
 // them when the first was a strategy; the stale one goes right after it; then the one that has won most on this
-// network, in every ladder; then the rest of the set's list for the name, the ones that have won first and the ones
-// that lose to plain last, and behind them all the ones that ladders of the name have tried. What the first connection
-// has already tried is not tried again; the whole ladder is MaxAttempts long.
+// network, in every ladder that has room for another beside it; then the rest of the set's list for the name, the ones
+// that have won first and the ones that lose to plain last, and behind them all the ones that ladders of the name have
+// tried. What the first connection has already tried is not tried again; the whole ladder is MaxAttempts long.
 func (f *Flows) order(q *request, h hint) []dpi.Strategy {
 	var l []dpi.Strategy
 	add := func(s dpi.Strategy, ok bool) {

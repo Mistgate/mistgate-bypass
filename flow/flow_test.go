@@ -346,7 +346,7 @@ func TestResetIsNotWaitedFor(t *testing.T) {
 }
 
 // What is not a TLS ClientHello, or has no name, gets one ordinary connection with the bytes written: no wait for
-// an answer, no ladder, nothing remembered.
+// an answer (T is long here, so that waiting for it would show), no ladder, nothing remembered.
 func TestNotTLSIsPassedThrough(t *testing.T) {
 	leakCheck(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -379,7 +379,7 @@ func TestNotTLSIsPassedThrough(t *testing.T) {
 		}
 		return c.(*net.TCPConn), nil
 	}
-	f := New(Config{Timing: Timing{TMin: tStep, TMax: tStep, Budget: tBudget}})
+	f := New(Config{Timing: Timing{TMin: 3 * time.Second, TMax: 3 * time.Second, Budget: 6 * time.Second}})
 	for _, c := range []struct {
 		name  string
 		hello []byte
@@ -390,7 +390,7 @@ func TestNotTLSIsPassedThrough(t *testing.T) {
 		t0 := time.Now()
 		res, err := f.Open(ctx, c.name, c.hello, dial)
 		check(t, err)
-		if res.Strategy != 1 || len(res.First) != 0 || time.Since(t0) > tStep/2 {
+		if res.Strategy != 1 || len(res.First) != 0 || time.Since(t0) > time.Second {
 			t.Errorf("%q: strategy %d, first %x, after %v", c.name, res.Strategy, res.First, time.Since(t0))
 		}
 		if b := <-got; string(b) != string(c.hello) {
@@ -409,7 +409,12 @@ func TestCancelInTheMiddleOfTheRaceLeavesNothing(t *testing.T) {
 	e := newEnv(t, dpitest.NameByAddress("example.org"), dpitest.Silence, "ru")
 	c, cancel := context.WithCancel(ctx)
 	defer cancel()
-	time.AfterFunc(2*tStep+tStep/2, cancel) // three connections are open
+	go func() {
+		for len(e.started()) < 3 && c.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel() // three connections are open
+	}()
 	t0 := time.Now()
 	_, err := e.fetch(c, "video.example.org")
 	if !errors.Is(err, context.Canceled) || time.Since(t0) > 2*tStep+tBudget/2 {
