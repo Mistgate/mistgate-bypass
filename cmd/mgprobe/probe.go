@@ -45,7 +45,7 @@ type prober struct {
 	orderSeed    int64         // of this run's order of the strategies
 	watched      []string      // hosts of which one opens while there is a line
 	watchEvery   time.Duration // between two looks at them
-	recheck      time.Duration // before the second look, after a failed one
+	recheck      time.Duration // before the next look, after a failed one
 	tick         time.Duration // between two looks at the clock
 	clock        func() time.Time
 	system       func(ctx context.Context, name string) ([]netip.Addr, error) // the system resolver

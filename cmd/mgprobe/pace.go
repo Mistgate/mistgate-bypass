@@ -16,7 +16,7 @@ const (
 	mobileGap  = 3 * time.Second  // the same on a mobile line, and on one the person did not name
 	againEvery = 10               // attempts of the matrix between two ordinary connections of a host
 	watchEvery = 20 * time.Second // between two looks at a site that must work
-	recheck    = 3 * time.Second  // after a look that failed, before the second one
+	recheck    = 3 * time.Second  // after a look that failed, before the next one
 	sleepJump  = 5 * time.Second  // the wall clock moving this far between two looks: the computer slept
 )
 
@@ -123,8 +123,9 @@ func (p *prober) watchClock(done <-chan struct{}, stop context.CancelFunc) {
 	}
 }
 
-// watchLine looks, until ctx ends, whether a site that must work still opens. Two failures in a row after a success
-// mean the line itself went away, and everything further would be written down as blocked: the run ends.
+// watchLine looks, until ctx ends, whether a site that must work still opens. Three failures in a row after a
+// success mean the line itself went away and not a moment of bad Wi-Fi, and everything further would be written down
+// as blocked: the run ends.
 func (p *prober) watchLine(ctx context.Context, stop context.CancelFunc, addrs map[string][]netip.Addr) {
 	worked, fails, good := false, 0, int64(0)
 	for !over(ctx) {
@@ -136,7 +137,7 @@ func (p *prober) watchLine(ctx context.Context, stop context.CancelFunc, addrs m
 		case up:
 			worked, fails, good = true, 0, at
 		case worked:
-			if fails++; fails >= 2 {
+			if fails++; fails >= 3 {
 				p.interrupt(false, good)
 				stop()
 				return
@@ -187,8 +188,11 @@ func voidAfter(rep *Report, fromMs int64) {
 		void(rep.Speed[i].AtMs, &rep.Speed[i].Outcome, &rep.Speed[i].Detail)
 	}
 	for i := range rep.Big {
-		void(rep.Big[i].AtMs, &rep.Big[i].Outcome, &rep.Big[i].Detail)
-		rep.Big[i].Freeze = rep.Big[i].Freeze && rep.Big[i].AtMs < fromMs
+		r := &rep.Big[i]
+		if r.AtMs >= fromMs && r.Outcome == outOK && r.End != "limit" && r.End != "eof" {
+			r.Outcome, r.Detail, r.Freeze = outSkipped, why, false // it began, and the line went away under it
+		}
+		void(r.AtMs, &r.Outcome, &r.Detail)
 	}
 	for i := range rep.QUIC {
 		void(rep.QUIC[i].AtMs, &rep.QUIC[i].Outcome, &rep.QUIC[i].Detail)

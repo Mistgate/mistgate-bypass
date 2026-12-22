@@ -245,7 +245,8 @@ func TestSecondProgram(t *testing.T) {
 	if u := alreadyRunning(lock); u != pg.url() {
 		t.Errorf("a running program: %q", u)
 	}
-	for _, stale := range []string{"http://127.0.0.1:1/" + pg.token + "/", "http://" + pg.host + "/" + strings.Repeat("0", 32) + "/", "https://example.com/"} {
+	for _, stale := range []string{"http://127.0.0.1:1/" + pg.token + "/", "http://" + pg.host + "/" + strings.Repeat("0", 32) + "/", "https://example.com/",
+		"http://127.0.0.1:1@" + pg.host + "/" + pg.token + "/"} {
 		os.WriteFile(lock, []byte(stale), 0o600)
 		if u := alreadyRunning(lock); u != "" {
 			t.Errorf("believed %q", stale)

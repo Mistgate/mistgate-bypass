@@ -205,23 +205,24 @@ func parseAddrs(s []string) (out []netip.Addr) {
 	return
 }
 
-// markBlockPage finds the provider's own page behind forged answers: one address given, alone, for sites of different
-// owners whose real addresses are others. A single such answer proves nothing: a site may have an address per region.
+// markBlockPage finds what looks like the provider's own page behind forged answers: one address given, alone, for
+// several domains whose real addresses are others. A single such answer proves nothing: a site may have an address per
+// region. The probe then goes to the real addresses, even when only a public resolver over plain UDP named them.
 func markBlockPage(dns []DNSResult) {
-	owners := map[string]map[string]bool{}
+	domains := map[string]map[string]bool{}
 	forged := func(d DNSResult) bool { return d.Verdict == "differ" && len(d.System) == 1 }
 	for _, d := range dns {
 		if forged(d) {
 			labels := strings.Split(d.Name, ".")
-			if owners[d.System[0]] == nil {
-				owners[d.System[0]] = map[string]bool{}
+			if domains[d.System[0]] == nil {
+				domains[d.System[0]] = map[string]bool{}
 			}
-			owners[d.System[0]][strings.Join(labels[max(0, len(labels)-2):], ".")] = true
+			domains[d.System[0]][strings.Join(labels[max(0, len(labels)-2):], ".")] = true
 		}
 	}
 	for i, d := range dns {
-		if forged(d) && len(owners[d.System[0]]) > 1 {
-			dns[i].Verdict = "system-blockpage"
+		if forged(d) && len(domains[d.System[0]]) > 1 {
+			dns[i].Verdict, dns[i].Used, dns[i].addrs = "system-blockpage", "doh", parseAddrs(d.DoH)
 		}
 	}
 }

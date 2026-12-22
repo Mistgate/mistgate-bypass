@@ -209,7 +209,7 @@ var dnsVerdict = map[string]string{
 	"differ":            "РАЗНЫЕ (подмена или другой регион)",
 	"system-empty":      "системный DNS пуст, а DoH ответил",
 	"system-suspicious": "системный DNS вернул адрес-заглушку (частный/служебный)",
-	"system-blockpage":  "ПОДМЕНА: системный DNS даёт один и тот же адрес для разных сайтов, похоже на страницу-заглушку провайдера",
+	"system-blockpage":  "ПОДМЕНА: системный DNS даёт один и тот же адрес для разных сайтов, похоже на страницу-заглушку провайдера или на DNS, который ведёт сайты через свой сервер",
 	"doh-unavailable":   "DoH недоступен, верим системному ответу",
 	"unresolved":        noRealAddr,
 }
@@ -302,7 +302,7 @@ func speedLine(s SpeedResult) string {
 // bigLines is the table of the foreign-hosting downloads and its summary line.
 func bigLines(big []BigResult) []string {
 	var out []string
-	var tested, froze []string
+	var tested, froze, broke []string
 	var stops []int64
 	byProv := map[string]map[string]BigResult{}
 	var order []string
@@ -335,6 +335,12 @@ func bigLines(big []BigResult) []string {
 		if got {
 			tested = append(tested, p)
 		}
+		brokeOff := func(r BigResult) bool {
+			return r.Outcome == outOK && !slices.Contains([]string{"limit", "eof", "timeout"}, r.End)
+		}
+		if !a.Freeze && !b.Freeze && (brokeOff(a) || brokeOff(b)) {
+			broke = append(broke, p)
+		}
 		if a.Freeze || b.Freeze {
 			froze = append(froze, p)
 			for _, r := range []BigResult{a, b} {
@@ -356,8 +362,15 @@ func bigLines(big []BigResult) []string {
 	}
 	sort.Slice(stops, func(i, j int) bool { return stops[i] < stops[j] })
 	line := fmt.Sprintf("Зарубежные датацентры: скачивание не обрывается, проверено %d", len(tested))
-	if len(froze) > 0 {
+	elsewhere := fmt.Sprintf("оборвалось в другом месте у %d из %d (%s)", len(broke), len(tested), strings.Join(broke, ", "))
+	switch {
+	case len(froze) == 0 && len(broke) > 0:
+		line = "Зарубежные датацентры: обрыва после ~16 КБ нет, но скачивание " + elsewhere
+	case len(froze) > 0:
 		line = fmt.Sprintf("Зарубежные датацентры: обрыв после ~%d КБ у %d из %d (%s)", stops[len(stops)/2], len(froze), len(tested), strings.Join(froze, ", "))
+		if len(broke) > 0 {
+			line += "; " + elsewhere
+		}
 	}
 	if len(tested) < len(order) {
 		line += fmt.Sprintf("; ещё %d не удалось проверить (нет соединения или файла)", len(order)-len(tested))

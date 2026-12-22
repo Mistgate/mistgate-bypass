@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	version    = "7"
+	version    = "8"
 	reportName = "Отчёт проверки сети.txt"
 	// fallbackName is for a system that refuses the Russian name.
 	fallbackName = "mgprobe-report.txt"

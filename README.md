@@ -27,7 +27,7 @@ a remote server, and a probe that measures which of them work on a given network
   address of the user, no adapter or Wi-Fi names. Started with a double click it serves one page on 127.0.0.1 (a random
   port, a token in the address, nothing fetched from outside) and opens the browser on it: three questions, one
   button, the progress, the report to save. `-console` asks and prints in the terminal instead, which is also what
-  happens when no browser opens; `-browser=false` serves the page and only prints its address. `web/` is the page,
+  happens when the page cannot be served; `-browser=false` serves the page and only prints its address. `web/` is the page,
   `kit/` what the archives for people are made of: the instruction (`Инструкция.html` in an archive), the macOS
   bundle's `Info.plist` and `pack.py`, which builds one archive per system and `SHA256SUMS`.
 

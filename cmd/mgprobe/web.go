@@ -315,7 +315,11 @@ func lockFile() string {
 func alreadyRunning(lock string) string {
 	b, err := os.ReadFile(lock)
 	u := strings.TrimSpace(string(b))
-	if err != nil || !strings.HasPrefix(u, "http://127.0.0.1:") {
+	if err != nil {
+		return ""
+	}
+	// The file may lie in a folder that others write to, and the browser is opened on what it says.
+	if p, err := url.Parse(u); err != nil || p.Scheme != "http" || p.User != nil || p.Hostname() != "127.0.0.1" {
 		return ""
 	}
 	c := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
@@ -333,17 +337,21 @@ func alreadyRunning(lock string) string {
 // servePage runs the page until it is closed. An error means no page could be shown: the caller falls back to the
 // console.
 func servePage(open bool) error {
-	show := func(u string) error {
+	// The page stays when no browser opens: its address is on the screen, and nothing is measured unasked.
+	show := func(u string) {
 		fmt.Printf("Если страница не открылась, скопируйте этот адрес в браузер:\n%s\n\n", u)
 		if !open {
-			return nil
+			return
 		}
-		return openBrowser(u)
+		if err := openBrowser(u); err != nil {
+			fmt.Printf("Браузер сам не открылся (%v). Откройте адрес вручную или запустите программу с ключом -console.\n\n", err)
+		}
 	}
 	lock := lockFile()
 	if u := alreadyRunning(lock); u != "" {
 		fmt.Println("Программа уже запущена. Открываю её страницу.")
-		return show(u + "#already")
+		show(u + "#already")
+		return nil
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -357,9 +365,7 @@ func servePage(open bool) error {
 		defer os.Remove(lock)
 	}
 	fmt.Printf("Проверка сети Mistgate, версия %s.\nСтраница проверки открывается в браузере. Это окно не закрывайте: оно закроется само, когда вы закроете страницу.\n\n", version)
-	if err := show(pg.url()); err != nil {
-		return err
-	}
+	show(pg.url())
 	go pg.watch()
 	<-pg.quit
 	return nil

@@ -190,7 +190,7 @@ func TestGentle(t *testing.T) {
 	}
 }
 
-// A site that stopped answering twice in a row ends the run; a site that never answered ends nothing.
+// A site that did not answer three times in a row ends the run; a site that never answered ends nothing.
 func TestWatchLine(t *testing.T) {
 	srv, roots := tlsServer(t, false)
 	p := testProber(portOf(srv.Listener.Addr()), roots)
@@ -227,7 +227,7 @@ func TestWatchLine(t *testing.T) {
 	}
 }
 
-// After one failed look the second comes at once: not after another whole interval.
+// After a failed look the next ones come at once, not after another whole interval, and two failures end nothing.
 func TestWatchLineSecondLook(t *testing.T) {
 	srv, roots := tlsServer(t, false)
 	// in front of the server, so that "gone" is a failure at once on every system (a closed port takes Windows 2 s)
@@ -247,7 +247,7 @@ func TestWatchLineSecondLook(t *testing.T) {
 	})
 	p := testProber(port, roots)
 	if p.recheck != 3*time.Second {
-		t.Fatalf("the second look comes after %v", p.recheck)
+		t.Fatalf("the next look comes after %v", p.recheck)
 	}
 	p.watched, p.watchEvery, p.recheck = []string{testHost}, 3*time.Second, 50*time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -289,7 +289,8 @@ func TestConclude(t *testing.T) {
 		return TLSResult{Host: host, Face: "chrome", Strategy: "plain", Outcome: outcome, AtMs: at}
 	}
 	rep := &Report{TLS: []TLSResult{row("ya.ru", outOK, 100), row("discord.com", outReset, 200), row("t.me", outReset, 9000)},
-		Big:   []BigResult{{Outcome: outOK, AtMs: 9000, Freeze: true}},
+		Big: []BigResult{{Outcome: outOK, AtMs: 9000, End: "idle-timeout", Freeze: true}, {Outcome: outOK, AtMs: 9000, End: "limit"},
+			{Outcome: outOK, AtMs: 200, End: "idle-timeout", Freeze: true}},
 		Voice: VoiceUDP{Hold: &HoldResult{}}}
 	conclude(rep, &Interruption{Second: 5, fromMs: 5000})
 	if rep.TLS[1].Outcome != outReset || rep.TLS[2].Outcome != outSkipped || rep.Big[0].Freeze || rep.Voice.Hold != nil {
@@ -297,6 +298,9 @@ func TestConclude(t *testing.T) {
 	}
 	if len(rep.Unusable) != 1 || !strings.Contains(rep.Unusable[0], "перестала отвечать на 5-й секунде") {
 		t.Errorf("%v", rep.Unusable)
+	}
+	if b := rep.Big; b[0].Outcome != outSkipped || b[1].Outcome != outOK || b[2].Outcome != outOK || !b[2].Freeze {
+		t.Errorf("%+v", b)
 	}
 	if f := findingOfRun(rep); f == nil || f.Lost != 5 || f.Slept {
 		t.Errorf("%+v", f)
@@ -562,7 +566,7 @@ func TestPlaceOf(t *testing.T) {
 }
 
 // Some providers answer with one address of their own for every blocked name.
-func TestOneAddressForManyOwnersIsABlockPage(t *testing.T) {
+func TestOneAddressForManyDomainsIsABlockPage(t *testing.T) {
 	d := func(name, verdict string, system ...string) DNSResult {
 		return DNSResult{Name: name, Verdict: verdict, System: system}
 	}
@@ -572,7 +576,12 @@ func TestOneAddressForManyOwnersIsABlockPage(t *testing.T) {
 		d("www.microsoft.com", "differ", "198.51.100.9"),
 		d("a.example", "same", "192.0.2.1"), d("b.test", "same", "192.0.2.1"), // shared hosting, confirmed by DoH
 	}
+	// DNS over HTTPS was closed, so only a resolver over plain UDP knew the real address.
+	dns[0].DoH, dns[0].DoHFrom, dns[0].Used, dns[0].addrs = []string{"192.0.2.10"}, "udp 192.0.2.53", "system", parseAddrs(dns[0].System)
 	markBlockPage(dns)
+	if a := dns[0].addrs; dns[0].Used != "doh" || len(a) != 1 || a[0].String() != "192.0.2.10" {
+		t.Errorf("the probe goes to %v from %s, not to the real address", a, dns[0].Used)
+	}
 	want := []string{"system-blockpage", "system-blockpage", "differ", "differ", "differ", "same", "same"}
 	for i, w := range want {
 		if dns[i].Verdict != w {
@@ -594,6 +603,20 @@ func TestBigLinesWithoutABreak(t *testing.T) {
 	} {
 		lines := bigLines([]BigResult{r})
 		if last := lines[len(lines)-1]; strings.Contains(last, "обрыв после") || r.Outcome != outOK && !strings.Contains(last, "не удалось проверить") {
+			t.Errorf("%q", last)
+		}
+	}
+	reset := BigResult{Provider: "B", TLS: "1.3", Outcome: outOK, Bytes: 100 << 10, End: "reset"}
+	frozen := BigResult{Provider: "C", TLS: "1.3", Outcome: outOK, Bytes: 16 << 10, End: "idle-timeout", Freeze: true}
+	for _, c := range []struct {
+		big        []BigResult
+		want, lack string
+	}{
+		{[]BigResult{reset}, "оборвалось в другом месте у 1 из 1 (B)", "не обрывается"},
+		{[]BigResult{frozen, reset}, "обрыв после ~16 КБ у 1 из 2 (C); оборвалось в другом месте у 1 из 2 (B)", "не обрывается"},
+	} {
+		lines := bigLines(c.big)
+		if last := lines[len(lines)-1]; !strings.Contains(last, c.want) || strings.Contains(last, c.lack) {
 			t.Errorf("%q", last)
 		}
 	}

@@ -1,6 +1,6 @@
 // mgprobe is a reachability probe: it tries ordinary-socket connection strategies against a fixed list of public
 // hosts and writes a report of what worked. It makes outgoing connections only, needs no rights and changes
-// nothing on the machine. The strategies themselves live in internal/dpi.
+// nothing on the machine. The strategies themselves live in package dpi.
 package main
 
 import (
