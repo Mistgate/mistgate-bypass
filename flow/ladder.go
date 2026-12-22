@@ -239,9 +239,10 @@ func (f *Flows) lead(r *run, key ladderKey, l *ladder) (o outcome, err error) {
 }
 
 // order is the strategies a ladder tries after the first connection, in order. The ordinary connection is among
-// them when the first was a strategy; the stale one goes right after it; then the set's list for the name, the
-// strategies that have won most on this network first and the ones that lose to plain last. What the first connection
-// has already tried is not tried again; the whole ladder is MaxAttempts long.
+// them when the first was a strategy; the stale one goes right after it; then the one that has won most on this
+// network, in every ladder; then the rest of the set's list for the name, the ones that have won first and the ones
+// that lose to plain last. What the first connection has already tried is not tried again; the whole ladder is
+// MaxAttempts long.
 //
 // passed[i] is how many places of the list are behind the ladder once it has started l[i]: none for the ones put in
 // front of the list, and a place whose strategy is in front already counts with the next one started.
@@ -264,11 +265,16 @@ func (f *Flows) order(q *request, h hint) (l []dpi.Strategy, passed []int) {
 		front(h.stale)
 	}
 	cands := slices.Clone(q.cands)
-	f.mem.rank(q.nm, cands)
+	if f.mem.rank(q.nm, cands) {
+		// A ladder can find nothing by bad luck, a moment with no network. What works here is not made to wait then
+		// until the whole list has gone round.
+		add(cands[0], 0)
+		cands = cands[1:]
+	}
 	// Ladders that found nothing have used up the head of the list: this one starts where they stopped, so that the
 	// strategies beyond the first MaxAttempts-1 are reached too, one ladder after the other. What counts is the places
-	// of the list, not the strategies started: with the ordinary connection or a remembered strategy in front a ladder
-	// has room for fewer of them, and a count of everything started would jump over the same places every time.
+	// of the list, not the strategies started: with others in front of the list a ladder has room for fewer of them, and
+	// a count of everything started would jump over the same places every time.
 	// ponytail: per name, from RAM; a list kept per part and per network if names of a part should share it.
 	if len(cands) > 0 {
 		k := h.rot % len(cands)

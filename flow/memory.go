@@ -423,8 +423,9 @@ func (m *Memory) nameRec(nm *netMem, t target) *rec {
 }
 
 // rank puts the candidates in the order of this network: the ones that have won most first, the ones that have
-// lost to plain too often last, the order of the set otherwise. It sorts the slice it is given.
-func (m *Memory) rank(nm *netMem, l []dpi.Strategy) {
+// lost to plain too often last, the order of the set otherwise. It sorts the slice it is given, and says whether the
+// first of it has won here (and does no harm).
+func (m *Memory) rank(nm *netMem, l []dpi.Strategy) (won bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	slices.SortStableFunc(l, func(a, b dpi.Strategy) int {
@@ -437,6 +438,7 @@ func (m *Memory) rank(nm *netMem, l []dpi.Strategy) {
 		}
 		return nm.wins[b.Num] - nm.wins[a.Num]
 	})
+	return len(l) > 0 && nm.wins[l[0].Num] > 0 && nm.harms[l[0].Num] < harmLimit
 }
 
 // failKind says why nothing opened.

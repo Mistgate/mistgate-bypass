@@ -25,9 +25,9 @@ func (l *lab) noWay(name string) []int {
 	return l.s.started()
 }
 
-// Every strategy of the lists that people really get is tried within as many ladders as the list needs, and with a
-// remembered strategy too, fresh or stale, that has stopped working: it and the ordinary connection leave a ladder room
-// for three of the list and not four.
+// Every strategy of the lists that people really get is tried within as many ladders as the list needs. A ladder has room
+// for four of the list; the strategy that has won on the network takes one place in each, and so does one remembered
+// for the name, fresh or stale, that has stopped working.
 func TestLaddersGoThroughTheWholeList(t *testing.T) {
 	for _, c := range []struct{ list, country, name string }{
 		{"ru", "ru", "blocked.example.org"},
@@ -40,20 +40,42 @@ func TestLaddersGoThroughTheWholeList(t *testing.T) {
 		if m, ok := set.Match(c.name); ok {
 			cands, tg.part = set.Candidates(c.country, m), partKey{m.Service.ID, m.Part.ID}
 		}
-		for _, memory := range []string{"nothing", "fresh", "stale"} {
-			t.Run(c.list+", "+memory+" remembered", func(t *testing.T) {
+		best, third := cands[0].Num, cands[2].Num
+		for _, k := range []struct {
+			memory     string
+			won        int // the strategy that has opened another name here; 0: none has
+			remembered int // the one remembered for this name
+			stale      bool
+			room       int // places a ladder has for the ones that are neither
+		}{
+			{"nothing", 0, 0, false, 4},
+			{"won elsewhere", best, 0, false, 3},
+			{"remembered", 0, best, false, 3},
+			{"stale", 0, best, true, 3},
+			{"remembered, another won", best, third, false, 2},
+			{"stale, another won", best, third, true, 2},
+		} {
+			t.Run(c.list+", "+k.memory, func(t *testing.T) {
 				l := newLab(t, broken, Timing{Budget: 20 * time.Second}, func(cfg *Config) { cfg.Country = func() string { return c.country } })
-				room := 4
-				if memory != "nothing" {
-					room = 3
-					win(l.mem, tg, 1, cands[0].Num, srcNone)
+				rest := len(cands)
+				if k.won != 0 {
+					win(l.mem, target{name: "opened.example.net"}, 1, k.won, srcNone)
+					rest--
 				}
-				if memory == "stale" {
+				if k.remembered != 0 {
+					win(l.mem, tg, 1, k.remembered, srcNone)
+					rest--
+				}
+				if k.stale {
 					l.clk.Advance(freshFor + time.Hour)
 				}
 				var tried []int
-				for range (len(cands) + room - 1) / room {
-					tried = append(tried, l.noWay(c.name)...)
+				for range (rest + k.room - 1) / k.room {
+					got := l.noWay(c.name)
+					if len(got) > 5 || (k.won != 0 && !slices.Contains(got, k.won)) {
+						t.Errorf("a ladder started %v; %d has won here", got, k.won)
+					}
+					tried = append(tried, got...)
 					l.clk.Advance(10*time.Minute + time.Second) // the name may have another ladder
 				}
 				for _, s := range cands {
@@ -76,6 +98,24 @@ func TestTheSameNetworkToldAgainKeepsThePlaceInTheList(t *testing.T) {
 			t.Fatalf("ladder %d started %v, want %v", i+1, got, want)
 		}
 		l.mem.SetNetwork("lab")
+	}
+}
+
+// A ladder that finds nothing by bad luck (a moment with no network) does not put off what works on the network: the next
+// one has it too, and goes on with the rest of the list.
+func TestWhatHasWonHereIsInEveryLadder(t *testing.T) {
+	list := ladderOf("ru")
+	l := newLab(t, broken, Timing{Budget: 20 * time.Second})
+	win(l.mem, target{name: "opened.example.net"}, 1, list[0], srcNone)
+	for i := range 2 {
+		if got, want := l.noWay("blocked.example.org"), append([]int{1, list[0]}, list[1+3*i:4+3*i]...); !slices.Equal(got, want) {
+			t.Fatalf("ladder %d started %v, want %v", i+1, got, want)
+		}
+		l.mem.SetNetwork("lab")
+	}
+	l.s.setAnswer(only(list[0], 0, tlsAnswer))
+	if res, err, _ := l.open(ctx, "blocked.example.org"); err != nil || res.Strategy != list[0] {
+		t.Errorf("strategy %d, %v", res.Strategy, err)
 	}
 }
 
