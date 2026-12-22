@@ -27,6 +27,7 @@ type MTResult struct {
 	Outcome string `json:"outcome"`
 	Detail  string `json:"detail,omitempty"`
 	Ms      int64  `json:"ms,omitempty"`
+	AtMs    int64  `json:"at_ms"` // from the start of the run
 }
 
 const (
@@ -100,10 +101,21 @@ func newObfsStreams(encKey, encIV, decKey, decIV []byte) (*obfs, error) {
 }
 
 // mtOnce runs one variant against one address.
-func (p *prober) mtOnce(ctx context.Context, dcName, addr, variant string, dcNum int) MTResult {
-	r := MTResult{DC: dcName, Variant: variant}
+func (p *prober) mtOnce(ctx context.Context, dcName, addr, variant string, dcNum int) (r MTResult) {
+	r = MTResult{DC: dcName, Variant: variant}
+	host, _, _ := net.SplitHostPort(addr)
+	if !p.turn(ctx, "tcp/"+host) {
+		r.Outcome, r.Detail = outSkipped, outOfTime
+		return r
+	}
 	start := time.Now()
-	defer func() { r.Ms = time.Since(start).Milliseconds() }()
+	r.AtMs = p.since()
+	defer func() {
+		r.Ms = time.Since(start).Milliseconds()
+		if r.Outcome != outOK && over(ctx) {
+			r.Outcome, r.Detail = outSkipped, outOfTime
+		}
+	}()
 	conn, err := (&net.Dialer{Timeout: p.dial}).DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
@@ -167,7 +179,8 @@ func (p *prober) mtOnce(ctx context.Context, dcName, addr, variant string, dcNum
 			if len(buf) == 0 {
 				r.Outcome, r.Detail = classify(err)
 			} else {
-				r.Outcome, r.Detail = outOther, fmt.Sprintf("%d bytes, then %s", len(buf), scrub(err.Error()))
+				_, why := classify(err)
+				r.Outcome, r.Detail = outOther, fmt.Sprintf("%d bytes, then %s", len(buf), why)
 			}
 			return r
 		}
@@ -205,7 +218,7 @@ func (p *prober) mtDC(ctx context.Context, dcName, addr string, dcNum int) []MTR
 	for _, v := range mtVariants {
 		r := p.mtOnce(ctx, dcName, net.JoinHostPort(addr, fmt.Sprint(p.port)), v, dcNum)
 		res = append(res, r)
-		p.logf("  %-4s %-18s %s", dcName, v, r.Outcome)
+		p.logf("mtproto", "Telegram %s, %s: %s", dcName, v, outcomeCode[r.Outcome])
 	}
 	return res
 }

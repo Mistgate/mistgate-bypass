@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
+	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,13 +17,65 @@ import (
 // go in: no process list, no interface names, no addresses of the machine.
 type Environment struct {
 	Distorted bool     `json:"distorted"`
-	Reasons   []string `json:"reasons,omitempty"`
-	DNSStub   []string `json:"dns_stub,omitempty"` // "name: kind of address" for control names answered with a stub
-	Tools     []string `json:"tools,omitempty"`    // running programs from bypassTools
+	Reasons   []string `json:"reasons,omitempty"`      // why nothing can be concluded
+	Notes     []string `json:"notes,omitempty"`        // worth knowing, but the run holds
+	DNSStub   []string `json:"dns_stub,omitempty"`     // "name: kind of address" for names answered with a stub
+	Tools     []string `json:"tools,omitempty"`        // running programs from bypassTools
+	VPN       []string `json:"vpn_programs,omitempty"` // running programs from vpnTools
 	Routes    []IfType `json:"route_interfaces,omitempty"`
-	WinDivert string   `json:"windivert"`         // loaded, not-loaded or unknown
-	Unknown   []string `json:"unknown,omitempty"` // what could not be checked
+	WinDivert string   `json:"windivert"`                  // loaded, not-loaded or unknown
+	Inspector []string `json:"certificate_from,omitempty"` // antivirus or filter that signed certificates
+	Unknown   []string `json:"unknown,omitempty"`          // what could not be checked
 }
+
+// tunnel says that traffic of the probe leaves through a virtual adapter or a tunnel.
+func (e Environment) tunnel() bool {
+	return slices.ContainsFunc(e.Routes, func(t IfType) bool { return t.Type == 53 || t.Type == 131 })
+}
+
+// atWork are the running programs that spoil the run: a VPN client only when its tunnel carries the traffic, or when
+// the routes could not be read and nothing says it does not.
+func (e Environment) atWork() []string {
+	if e.tunnel() || len(e.Routes) == 0 {
+		return append(slices.Clone(e.Tools), e.VPN...)
+	}
+	return e.Tools
+}
+
+func (e *Environment) addRoutes(types []int) {
+	for _, t := range types {
+		if !slices.ContainsFunc(e.Routes, func(r IfType) bool { return r.Type == t }) {
+			e.Routes = append(e.Routes, newIfType(t))
+		}
+	}
+}
+
+// judge sets what follows from the findings: Reasons, why nothing can be concluded, and Notes.
+func (e *Environment) judge() {
+	e.Reasons = unusable(*e)
+	e.Distorted = len(e.Reasons) > 0
+	e.Notes = nil
+	if len(e.DNSStub) > 0 {
+		e.Notes = append(e.Notes, "системный DNS отвечает на часть имён служебными адресами ("+strings.Join(e.DNSStub, "; ")+
+			"): так делают прокси на компьютере, роутер или провайдер. Такие адреса для проверок не используются.")
+	}
+	if len(e.VPN) > 0 && !e.tunnel() && len(e.Routes) > 0 {
+		e.Notes = append(e.Notes, "запущены программы VPN или прокси ("+strings.Join(e.VPN, ", ")+"), но проверка идёт не через их туннель.")
+	}
+	for _, r := range e.Routes {
+		switch {
+		case r.Type == 23:
+			e.Notes = append(e.Notes, "интернет идёт через PPP-подключение: для домашнего интернета с PPPoE это нормально; если это VPN (L2TP, PPTP), выключите его и повторите проверку.")
+		case !r.Normal && r.Type != 53 && r.Type != 131:
+			e.Notes = append(e.Notes, fmt.Sprintf("интернет идёт через необычное подключение: тип %d (%s).", r.Type, r.Word))
+		}
+	}
+}
+
+// publicSplit is one address from each half of the address space, so that a VPN's pair of half routes is seen too.
+var publicSplit = []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("200.1.1.1")}
+
+func defaultRouteTypes() ([]int, error) { return routeTypes(publicSplit) }
 
 // IfType is the type of an interface a default route leaves through.
 type IfType struct {
@@ -39,16 +93,19 @@ func newIfType(t int) IfType {
 	if !ok {
 		w = "unknown type"
 	}
+	if t == 6 && runtime.GOOS == "darwin" {
+		w = "Ethernet или Wi-Fi" // macOS calls both "enN", see ifTypeOfName
+	}
 	return IfType{Type: t, Word: w, Normal: t == 6 || t == 71 || t == 243 || t == 244}
 }
 
-// matchTools returns, sorted and without repeats, the entries of bypassTools that are among the running programs.
+// matchTools returns, sorted and without repeats, the entries of list that are among the running programs.
 // The comparison ignores case and a trailing .exe.
-func matchTools(running []string) []string {
+func matchTools(running, list []string) []string {
 	var out []string
 	for _, n := range running {
 		n = strings.TrimSuffix(strings.ToLower(n), ".exe")
-		if slices.Contains(bypassTools, n) && !slices.Contains(out, n) {
+		if slices.Contains(list, n) && !slices.Contains(out, n) {
 			out = append(out, n)
 		}
 	}
@@ -56,14 +113,15 @@ func matchTools(running []string) []string {
 	return out
 }
 
-// checkEnvironment looks at the machine; what the platform cannot tell is listed in Unknown.
-func (p *prober) checkEnvironment(ctx context.Context) Environment {
+// lookLocal is the part of the check that reads local state only (programs, route, driver) and sends nothing: the
+// page asks it before a run.
+func lookLocal() Environment {
 	var e Environment
 	e.WinDivert = "unknown"
 	if procs, err := listProcesses(); err != nil {
 		e.Unknown = append(e.Unknown, "список программ")
 	} else {
-		e.Tools = matchTools(procs)
+		e.Tools, e.VPN = matchTools(procs, bypassTools), matchTools(procs, vpnTools)
 	}
 	if types, err := defaultRouteTypes(); err != nil {
 		e.Unknown = append(e.Unknown, "маршрут по умолчанию")
@@ -79,6 +137,12 @@ func (p *prober) checkEnvironment(ctx context.Context) Environment {
 	} else {
 		e.WinDivert = "not-loaded"
 	}
+	return e
+}
+
+// checkEnvironment looks at the machine; what the platform cannot tell is listed in Unknown.
+func (p *prober) checkEnvironment(ctx context.Context) Environment {
+	e := lookLocal()
 
 	// The system resolver on every probed name: a real answer is a public address. A stub for a service name only is
 	// how a router or a proxy that takes that service over shows itself.
@@ -86,41 +150,33 @@ func (p *prober) checkEnvironment(ctx context.Context) Environment {
 	for _, s := range services {
 		hosts = append(hosts, s.Hosts...)
 	}
-	for _, h := range hosts {
-		c, cancel := context.WithTimeout(ctx, 4*time.Second)
-		addrs, err := net.DefaultResolver.LookupNetIP(c, "ip4", h)
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if k := stubKind(a.Unmap()); k != "" {
-				e.DNSStub = append(e.DNSStub, h+": "+k)
-				break
+	stubs := make([]string, len(hosts))
+	var wg sync.WaitGroup
+	for i, h := range hosts { // all at once: a dead resolver must not eat the run's time name by name
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			addrs, err := p.system(c, h)
+			if err != nil {
+				return
 			}
-		}
-	}
-
-	if len(e.DNSStub) > 0 {
-		e.Reasons = append(e.Reasons, "системный DNS отвечает на имена служебными адресами (так делает прокси или VPN на компьютере или роутере) ("+strings.Join(e.DNSStub, "; ")+
-			"): так отвечает чужая программа, подменяющая адреса для всей системы, или заглушка")
-	}
-	if len(e.Tools) > 0 {
-		e.Reasons = append(e.Reasons, "запущены программы обхода или VPN: "+strings.Join(e.Tools, ", "))
-	}
-	for _, r := range e.Routes {
-		if !r.Normal {
-			note := ""
-			if r.Type == 23 {
-				note = " (для домашнего интернета с PPPoE это нормально, для VPN нет)"
+			for _, a := range addrs {
+				if k := stubKind(a.Unmap()); k != "" {
+					stubs[i] = h + ": " + k
+					return
+				}
 			}
-			e.Reasons = append(e.Reasons, fmt.Sprintf("маршрут по умолчанию идёт через интерфейс типа %d (%s), а не Ethernet, Wi-Fi или мобильный%s", r.Type, r.Word, note))
+		}()
+	}
+	wg.Wait()
+	for _, s := range stubs {
+		if s != "" {
+			e.DNSStub = append(e.DNSStub, s)
 		}
 	}
-	if e.WinDivert == "loaded" {
-		e.Reasons = append(e.Reasons, "загружен драйвер WinDivert: программа с ним перехватывает и меняет пакеты")
-	}
-	e.Distorted = len(e.Reasons) > 0
+	e.judge()
 	return e
 }
 
@@ -129,13 +185,20 @@ func (e Environment) lines() []string {
 	var out []string
 	if e.Distorted {
 		out = append(out,
-			"ВНИМАНИЕ. Результаты искажены: на этом компьютере есть то, что меняет сетевой трафик. Проверка всё равно выполняется,",
-			"но выводы о сети провайдера по этому отчёту делать нельзя. Закройте перечисленное и запустите пробник ещё раз.")
+			"ВНИМАНИЕ. Результаты искажены: на этом компьютере есть то, что меняет трафик проверки. Проверка всё равно выполняется,",
+			"но выводы о сети провайдера по этому отчёту делать нельзя. Выключите перечисленное и запустите пробник ещё раз.")
 		for _, r := range e.Reasons {
 			out = append(out, "  - "+r)
 		}
 	} else {
-		out = append(out, "Признаков искажения не найдено: программ обхода и VPN, подмены DNS, туннельного маршрута и драйвера WinDivert нет.")
+		out = append(out, "Ничего, что портит замер, не найдено: ни программ обхода, ни туннеля VPN, ни драйвера WinDivert (из того, что удалось проверить).")
+	}
+	for _, n := range e.Notes {
+		out = append(out, "Заметка: "+n)
+	}
+	if len(e.Inspector) > 0 {
+		out = append(out, "Заметка: соединения на этом компьютере проверяет "+strings.Join(e.Inspector, ", ")+
+			" (видно по сертификату). Сервер тогда получает не тот первый пакет, и способы 2-28 мало что значат.")
 	}
 	routes := "не удалось определить"
 	if len(e.Routes) > 0 {
@@ -146,7 +209,7 @@ func (e Environment) lines() []string {
 		routes = strings.Join(w, ", ")
 	}
 	windivert := map[string]string{"loaded": "загружен", "not-loaded": "не загружен", "unknown": "не удалось узнать"}[e.WinDivert]
-	out = append(out, "Тип интерфейса маршрута по умолчанию: "+routes+". Драйвер WinDivert: "+windivert+".")
+	out = append(out, "Типы интерфейсов, через которые идёт проверка: "+routes+". Драйвер WinDivert: "+windivert+".")
 	if len(e.Unknown) > 0 {
 		out = append(out, "Не удалось проверить: "+strings.Join(e.Unknown, ", ")+".")
 	}

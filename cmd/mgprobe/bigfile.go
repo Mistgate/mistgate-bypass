@@ -19,6 +19,7 @@ type BigResult struct {
 	Bytes    int64  `json:"bytes"`
 	End      string `json:"end,omitempty"` // limit, eof, idle-timeout, timeout, reset, closed or other
 	Ms       int64  `json:"ms,omitempty"`
+	AtMs     int64  `json:"at_ms"` // from the start of the run
 	Freeze   bool   `json:"freeze_16k,omitempty"`
 }
 
@@ -60,8 +61,11 @@ func (p *prober) bigFile(ctx context.Context, b bigFile, addrs map[string][]neti
 				continue
 			}
 			t := p.fetch(ctx, fetchReq{Host: u.Hostname(), Path: u.RequestURI(), IPs: ips, Face: faceByName(f.face), Strat: p.ladder[0],
-				Limit: freezeLimit, Total: freezeTotal, Idle: p.freeze})
-			r.Outcome, r.Detail, r.Bytes, r.End, r.Ms = t.Outcome, t.Detail, t.Bytes, t.End, t.ReadMs
+				Limit: freezeLimit, Total: freezeTotal, Idle: p.freeze, Partial: true,
+				// Hetzner's file servers close the connection on a request that says it is Chrome and give the file to
+				// curl. The name is inside TLS, so no filter on the way sees it.
+				Agent: "curl/8.5.0"})
+			r.Outcome, r.Detail, r.Bytes, r.End, r.Ms, r.AtMs = t.Outcome, t.Detail, t.Bytes, t.End, t.ReadMs, t.AtMs
 			if t.Outcome == outOK && t.Status != 200 {
 				r.Outcome, r.Detail = outOther, "http status "+strconv.Itoa(t.Status) // a missing file is not a test result
 			}
@@ -70,7 +74,7 @@ func (p *prober) bigFile(ctx context.Context, b bigFile, addrs map[string][]neti
 				break
 			}
 		}
-		p.logf("  %-14s TLS %s %-18s %d B, %s", b.Name, f.tls, r.Outcome, r.Bytes, r.End)
+		p.logf("big", "%s, TLS %s: %s, %d КБ", b.Name, f.tls, outcomeCode[r.Outcome], r.Bytes>>10)
 		out = append(out, r)
 	}
 	return out

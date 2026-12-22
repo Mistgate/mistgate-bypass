@@ -6,8 +6,10 @@ import (
 )
 
 const (
-	version    = "3"
-	reportName = "mgprobe-report.txt"
+	version    = "7"
+	reportName = "Отчёт проверки сети.txt"
+	// fallbackName is for a system that refuses the Russian name.
+	fallbackName = "mgprobe-report.txt"
 
 	// probeSeed fixes the random cut points of the strategies, so a run can be repeated; the report states it.
 	probeSeed = 20261117
@@ -79,8 +81,11 @@ var dohEndpoints = []dohEndpoint{
 	{"dns.adguard-dns.com", "https://dns.adguard-dns.com/dns-query", false},
 }
 
-// Strict timeouts keep the whole run under six minutes.
+// Strict timeouts keep the whole run under seven minutes.
 const (
+	runLimit      = 400 * time.Second
+	matrixLimit   = 285 * time.Second
+	idleTime      = 3 * time.Second // an answer with no data for this long has broken off
 	dialTimeout   = 3 * time.Second
 	handshakeTime = 4 * time.Second // from connect to the end of the TLS handshake
 	responseTime  = 5 * time.Second // from the request to the response headers
@@ -126,14 +131,20 @@ const (
 	freezeTo   = 40 << 10
 )
 
-// bypassTools are the program names (without .exe, lower case) of known bypass tools, proxies and VPN clients.
-// A running one changes what the probe measures, so only the matching names go into the report.
-var bypassTools = []string{"winws", "winws2", "goodbyedpi", "ciadpi", "byedpi", "spoofdpi", "zapret", "warp-svc", "tailscaled",
-	"wireguard", "openvpn", "amneziavpn", "amneziawg", "mistgate-clientd", "sing-box", "xray", "v2ray", "v2rayn", "nekoray",
-	"nekobox", "hiddify", "clash", "mihomo", "clash-verge", "outline", "psiphon", "lantern", "tor", "proxifier", "happ",
-	"throne", "karing",
+// bypassTools and vpnTools are program names (without .exe, lower case). Only the matching names go into the report.
+
+// bypassTools change packets or connections for as long as they run, so a running one spoils the run by itself.
+// openvpn is here because its process runs only while it is connected, and its older adapter looks like Ethernet.
+var bypassTools = []string{"winws", "winws2", "goodbyedpi", "ciadpi", "byedpi", "spoofdpi", "zapret", "tpws", "nfqws",
+	"nfqws2", "dvtws", "dvtws2", "openvpn", "proxifier", "adguard", "adguardsvc"}
+
+// vpnTools are VPN clients and proxies. Many keep running with the VPN switched off, so one spoils the run only
+// when the traffic goes through a tunnel.
+var vpnTools = []string{"warp-svc", "tailscaled", "wireguard", "amneziavpn", "amneziawg", "mistgate-clientd", "sing-box",
+	"xray", "v2ray", "v2rayn", "nekoray", "nekobox", "hiddify", "clash", "mihomo", "clash-verge", "outline", "psiphon",
+	"lantern", "tor", "happ", "throne", "karing",
 	// as the programs are named on macOS and Linux
 	"cloudflarewarp", "cloudflare warp", "wireguard-go", "tailscale", "ipnextension", "tunnelblick", "viscosity", "clashx",
 	"clashx pro", "clashx meta", "clash verge", "clash-verge-service", "v2rayu", "v2box", "v2raya", "shadowrocket", "surge",
-	"foxray", "streisand", "tpws", "nfqws", "nfqws2", "dvtws", "dvtws2", "openvpn connect", "protonvpn", "nordvpn",
-	"mullvad vpn", "expressvpn", "adguard vpn", "outline client"}
+	"foxray", "streisand", "openvpn connect", "protonvpn", "nordvpn", "mullvad vpn", "expressvpn", "adguard vpn",
+	"outline client"}
