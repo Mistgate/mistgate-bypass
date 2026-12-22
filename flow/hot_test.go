@@ -165,11 +165,11 @@ func TestRememberedStrategyOpensWithOneConnection(t *testing.T) {
 	}
 	e.reset()
 	for range 5 {
-		if s, err := e.fetch(ctx, "video.example.org"); err != nil || s != 6 {
+		if s, err := e.fetch(ctx, "video.example.org"); err != nil || s != 15 {
 			t.Fatalf("%d %v", s, err)
 		}
 	}
-	if n := e.count(6); n != 5 || len(e.started()) != 5 {
+	if n := e.count(15); n != 5 || len(e.started()) != 5 {
 		t.Errorf("started %v", e.started())
 	}
 }

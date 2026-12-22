@@ -61,18 +61,18 @@ func TestFilterOfOneKindOpensWithTheFirstOfTheList(t *testing.T) {
 	e := newEnv(t, dpitest.NameInOneRecord(dpitest.OutOfBand, "example.org"), dpitest.Silence, "ru")
 	s, err := e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 6 || !slices.Equal(e.started(), []int{1, 6}) {
+	if s != 15 || !slices.Equal(e.started(), []int{1, 16, 15}) {
 		t.Fatalf("strategy %d, started %v", s, e.started())
 	}
 	e.reset()
 	before := e.flt.Accepted()
 	s, err = e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 6 || !slices.Equal(e.started(), []int{6}) || e.flt.Accepted() != before+1 {
+	if s != 15 || !slices.Equal(e.started(), []int{15}) || e.flt.Accepted() != before+1 {
 		t.Errorf("the second time: strategy %d, started %v, %d new connections", s, e.started(), e.flt.Accepted()-before)
 	}
-	if w := e.mem.cur.wins[6]; w != 1 { // only the ladder counts
-		t.Errorf("wins of 6: %d", w)
+	if w := e.mem.cur.wins[15]; w != 1 { // only the ladder counts
+		t.Errorf("wins of 15: %d", w)
 	}
 }
 
@@ -82,16 +82,16 @@ func TestPartResultIsSharedByItsNames(t *testing.T) {
 	s, err := e.fetch(ctx, "rr1---sn-aaaa.googlevideo.com")
 	check(t, err)
 	ev := e.heard()
-	if s != 6 || len(ev) != 1 || ev[0].Kind != EventOpened || ev[0].Service != "yt" || ev[0].Part != "video" || ev[0].Strategy != 6 || !ev[0].Ladder {
+	if s != 15 || len(ev) != 1 || ev[0].Kind != EventOpened || ev[0].Service != "yt" || ev[0].Part != "video" || ev[0].Strategy != 15 || !ev[0].Ladder {
 		t.Fatalf("strategy %d, events %+v", s, ev)
 	}
 	e.reset()
 	s, err = e.fetch(ctx, "rr2---sn-bbbb.googlevideo.com")
 	check(t, err)
-	if s != 6 || !slices.Equal(e.started(), []int{6}) {
+	if s != 15 || !slices.Equal(e.started(), []int{15}) {
 		t.Errorf("another name of the part: strategy %d, started %v", s, e.started())
 	}
-	if p := e.mem.Parts(); len(p) != 1 || p[0].Part != "video" || p[0].Strategy != 6 {
+	if p := e.mem.Parts(); len(p) != 1 || p[0].Part != "video" || p[0].Strategy != 15 {
 		t.Errorf("parts %+v", p)
 	}
 }
@@ -102,13 +102,13 @@ func TestAnotherFilterAnotherWinner(t *testing.T) {
 	e := newEnv(t, dpitest.NameInFirstSegments(2, dpitest.OutOfBand, "example.org"), dpitest.Silence, "tr")
 	s, err := e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 7 || !slices.Equal(e.started(), []int{1, 6, 7}) {
+	if s != 16 || !slices.Equal(e.started(), []int{1, 6, 16}) {
 		t.Fatalf("strategy %d, started %v", s, e.started())
 	}
 	e.reset()
 	s, err = e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 7 || !slices.Equal(e.started(), []int{7}) {
+	if s != 16 || !slices.Equal(e.started(), []int{16}) {
 		t.Errorf("the second time: strategy %d, started %v", s, e.started())
 	}
 }
@@ -165,7 +165,7 @@ func TestEverythingSilentMakesTheNameDead(t *testing.T) {
 	if !errors.Is(err, ErrNoWay) || time.Since(t0) < tBudget*3/4 {
 		t.Fatalf("%v after %v", err, time.Since(t0))
 	}
-	if want := []int{1, 6, 16, 8, 15}; !slices.Equal(e.started(), want) {
+	if want := []int{1, 16, 15, 6, 21}; !slices.Equal(e.started(), want) {
 		t.Errorf("started %v, want %v", e.started(), want)
 	}
 	if ev := e.heard(); len(ev) != 1 || ev[0].Kind != EventFailed || ev[0].Reason != ReasonNoWay {
@@ -202,11 +202,11 @@ func TestParallelFlowsShareOneLadder(t *testing.T) {
 	close(gate)
 	wg.Wait()
 	for i := range n {
-		if errs[i] != nil || got[i] != 7 {
+		if errs[i] != nil || got[i] != 16 {
 			t.Errorf("flow %d: strategy %d, %v", i, got[i], errs[i])
 		}
 	}
-	if e.count(6) != 1 || e.count(7) != n || e.count(1) > n {
+	if e.count(6) != 1 || e.count(16) != n || e.count(1) > n {
 		t.Errorf("started %v", e.started())
 	}
 }
@@ -251,7 +251,7 @@ func TestStrategyThatBreaksASiteIsForgotten(t *testing.T) {
 	}
 	e := newEnv(t, pred, dpitest.Silence, "ru")
 	e.small = true
-	if s, err := e.fetch(ctx, "rr1.googlevideo.com"); err != nil || s != 6 {
+	if s, err := e.fetch(ctx, "rr1.googlevideo.com"); err != nil || s != 16 {
 		t.Fatalf("strategy %d, %v", s, err)
 	}
 
@@ -260,10 +260,10 @@ func TestStrategyThatBreaksASiteIsForgotten(t *testing.T) {
 		e.reset()
 		s, err := e.fetch(ctx, name)
 		check(t, err)
-		if s != 1 || !slices.Equal(e.started(), []int{6, 1}) {
+		if s != 1 || !slices.Equal(e.started(), []int{16, 1}) {
 			t.Errorf("%s: strategy %d, started %v", name, s, e.started())
 		}
-		broken := slices.ContainsFunc(e.heard(), func(ev Event) bool { return ev.Kind == EventBroken && ev.Strategy == 6 })
+		broken := slices.ContainsFunc(e.heard(), func(ev Event) bool { return ev.Kind == EventBroken && ev.Strategy == 16 })
 		if broken != (i == 2) {
 			t.Errorf("%s: broken %v, events %+v", name, broken, e.heard())
 		}
@@ -273,7 +273,7 @@ func TestStrategyThatBreaksASiteIsForgotten(t *testing.T) {
 	if s, err := e.fetch(ctx, "rr2.googlevideo.com"); err != nil || s != 1 || !slices.Equal(e.started(), []int{1}) {
 		t.Errorf("a name that works as it is: strategy %d, started %v, %v", s, e.started(), err)
 	}
-	if e.mem.cur.harms[6] != 3 {
+	if e.mem.cur.harms[16] != 3 {
 		t.Errorf("harms %v", e.mem.cur.harms)
 	}
 	if p := e.mem.Parts(); len(p) != 0 {
@@ -289,13 +289,13 @@ func TestStrategyThatBreaksASiteIsForgotten(t *testing.T) {
 		t.Errorf("parts %+v", p)
 	}
 
-	// The filter changes its mind again: the ladder starts over and finds a strategy, 6 having lost to plain three
-	// times before.
+	// The filter changes its mind again: the ladder starts over and finds a strategy, 16 having lost to plain three
+	// times before and so gone down.
 	onlyPlain.Store(false)
 	e.reset()
 	s, err := e.fetch(ctx, "rr6.googlevideo.com")
 	check(t, err)
-	if s != 16 || !slices.Equal(e.started(), []int{1, 16}) {
+	if s != 15 || !slices.Equal(e.started(), []int{1, 15}) {
 		t.Errorf("strategy %d, started %v", s, e.started())
 	}
 	if p := e.mem.Parts(); len(p) != 1 || p[0].Strategy != s {
@@ -315,14 +315,14 @@ func TestWinnerThatStopsWorkingIsReplaced(t *testing.T) {
 		}
 		return oneRecord(f)
 	}, dpitest.Silence, "ru")
-	if s, err := e.fetch(ctx, "video.example.org"); err != nil || s != 6 {
+	if s, err := e.fetch(ctx, "video.example.org"); err != nil || s != 15 {
 		t.Fatalf("strategy %d, %v", s, err)
 	}
 	second.Store(true)
 	e.reset()
 	s, err := e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 16 || !slices.Equal(e.started(), []int{6, 1, 16}) {
+	if s != 16 || !slices.Equal(e.started(), []int{15, 1, 16}) {
 		t.Fatalf("strategy %d, started %v", s, e.started())
 	}
 	e.reset()
@@ -340,7 +340,7 @@ func TestResetIsNotWaitedFor(t *testing.T) {
 	t0 := time.Now()
 	s, err := e.fetch(ctx, "video.example.org")
 	check(t, err)
-	if s != 6 || time.Since(t0) > time.Second {
+	if s != 16 || time.Since(t0) > time.Second {
 		t.Errorf("strategy %d after %v", s, time.Since(t0))
 	}
 }

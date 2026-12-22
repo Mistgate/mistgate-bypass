@@ -1,12 +1,17 @@
 package sets
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -303,5 +308,127 @@ func TestErrorIsReadable(t *testing.T) {
 	}
 	if Code(errors.New("other")) != "" || Code(nil) != "" {
 		t.Fatal("not ours")
+	}
+}
+
+// Set 3 uses only the grammar and references understood by the set 2 loader.
+// The loader and dpi grammar are unchanged since c314645; exercise the signed download path at its sequence floor.
+func TestSet3AcceptedBySet2Client(t *testing.T) {
+	pub, priv := keys(t)
+	s, err := OpenWith(pub, embedded, sign(priv, string(embedded)), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Seq != 3 || s.Date.Unix() != 1797811200 {
+		t.Fatalf("set metadata: %d %v", s.Seq, s.Date)
+	}
+}
+
+func TestSet3CustomPlans(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		cfg := &tls.Config{ServerName: "www.youtube.com", CurvePreferences: []tls.CurveID{tls.X25519}}
+		if large {
+			cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+		}
+		a, b := net.Pipe()
+		go func() { defer a.Close(); _ = tls.Client(a, cfg).Handshake() }()
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(b, hdr); err != nil {
+			t.Fatal(err)
+		}
+		hello := append(hdr, make([]byte, int(hdr[3])<<8|int(hdr[4]))...)
+		if _, err := io.ReadFull(b, hello[5:]); err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+		if large && (len(hello) < 1300 || len(hello) > 1800) || !large && len(hello) >= 1000 {
+			t.Fatalf("unexpected hello size %d", len(hello))
+		}
+		h, err := dpi.ParseClientHello(hello)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, end, mid := h.HostStart, h.HostEnd, h.MidSLD
+		cases := []struct {
+			n               int
+			cuts, recs, ttl []int
+			oob             int
+		}{
+			{21, []int{1, start + 1, start + 3, start + 6, start + 9, start + 12, start + 15, start + 20, start + 30}, nil, []int{0}, -1},
+			{22, []int{1, start + 1, start + 3, start + 6, start + 12, start + 14, start + 20, start + 24, start + 30}, nil, []int{1, 3, 5, 7}, 0},
+			{23, []int{start + 25}, []int{start + 5}, nil, -1},
+			{24, []int{50, start + 50}, []int{start + 5}, nil, -1},
+			{25, []int{mid}, []int{mid}, nil, -1},
+			{26, []int{end - 5}, []int{end - 5}, nil, -1},
+			{27, []int{1, start + 1, start + 3, start + 6, start + 12, start + 14, start + 20, start + 24, start + 30}, nil, []int{0, 3, 5, 7}, -1},
+			{28, []int{1}, []int{start + 1}, nil, -1},
+		}
+		for _, c := range cases {
+			t.Run(fmt.Sprintf("large=%v/%d", large, c.n), func(t *testing.T) {
+				var st dpi.Strategy
+				for _, candidate := range Embedded().Site("ru") {
+					if candidate.Num == c.n {
+						st = candidate
+						break
+					}
+				}
+				if st.Num != c.n {
+					t.Fatal("missing strategy")
+				}
+				p := st.Plan(hello)
+				var stream []byte
+				var bounds, ttls []int
+				oob := -1
+				chunk := 0
+				for _, piece := range p {
+					if piece.OOB {
+						oob = chunk - 1
+						continue
+					}
+					stream = append(stream, piece.Data...)
+					bounds = append(bounds, len(stream))
+					if piece.TTL == 1 {
+						ttls = append(ttls, chunk)
+					}
+					chunk++
+				}
+				bounds = bounds[:len(bounds)-1]
+				var want []int
+				for _, x := range c.cuts {
+					if x > 0 && x < len(hello) {
+						adjusted := x
+						for _, r := range c.recs {
+							if r < x {
+								adjusted += 5
+							}
+						}
+						want = append(want, adjusted)
+					}
+				}
+				if !slices.Equal(bounds, want) || !slices.Equal(ttls, c.ttl) || oob != c.oob {
+					t.Fatalf("bounds %v want %v; ttl %v want %v; oob %d want %d", bounds, want, ttls, c.ttl, oob, c.oob)
+				}
+				var payload []byte
+				var ends []int
+				rest := stream
+				for len(rest) > 0 {
+					if len(rest) < 5 || rest[0] != 0x16 {
+						t.Fatal("bad TLS record")
+					}
+					n := int(rest[3])<<8 | int(rest[4])
+					if len(rest) < 5+n {
+						t.Fatal("short TLS record")
+					}
+					payload = append(payload, rest[5:5+n]...)
+					rest = rest[5+n:]
+					if len(rest) > 0 {
+						ends = append(ends, len(payload)+5)
+					}
+				}
+				if !bytes.Equal(payload, hello[5:]) || !slices.Equal(ends, c.recs) {
+					t.Fatalf("records end %v want %v or payload changed", ends, c.recs)
+				}
+			})
+		}
 	}
 }

@@ -5,6 +5,9 @@ import (
 	"sync"
 )
 
+// Strategy 27: https://ntc.party/t/9057/491 and https://ntc.party/t/9057/498 (2 authors).
+// Strategy 28: https://ntc.party/t/9057/491 and https://ntc.party/t/9057/498 (2 authors).
+//
 //go:embed bypass.json
 var embedded []byte
 
