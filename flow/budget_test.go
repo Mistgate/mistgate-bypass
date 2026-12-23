@@ -35,8 +35,8 @@ func TestStrategyThatCannotBeAnsweredInTimeIsNotStarted(t *testing.T) {
 	r.actx, r.cancel = context.WithCancel(ctx)
 	defer r.finish()
 	pending := f.set().Site("ru")[:1]
-	if _, err := r.race(pending, nil, false); !errors.Is(err, ErrNoWay) || r.launched != 0 || len(r.atts) != 0 {
-		t.Errorf("%v, launched %d, attempts %d", err, r.launched, len(r.atts))
+	if _, err := r.race(pending, nil, false); !errors.Is(err, ErrNoWay) || len(r.nums) != 0 || len(r.atts) != 0 {
+		t.Errorf("%v, started %v, attempts %d", err, r.nums, len(r.atts))
 	}
 }
 
