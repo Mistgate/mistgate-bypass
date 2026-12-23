@@ -31,9 +31,10 @@ const testHost = "example.com" // a name in the certificate of httptest's TLS se
 var loopback = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 
 func testProber(port int, roots *x509.CertPool) *prober {
-	p := newProber(io.Discard)
+	p := newProber(nil)
 	p.port, p.roots = port, roots
 	p.handshake, p.response, p.mt, p.freeze = 400*time.Millisecond, 400*time.Millisecond, 600*time.Millisecond, 500*time.Millisecond
+	p.gap, p.quiet = 0, 500*time.Millisecond
 	return p
 }
 
@@ -55,9 +56,13 @@ func tlsServer(t *testing.T, h2 bool) (*httptest.Server, *x509.CertPool) {
 	srv.EnableHTTP2 = h2
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
+	return srv, testRoots(srv)
+}
+
+func testRoots(srv *httptest.Server) *x509.CertPool {
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	return srv, roots
+	return roots
 }
 
 func portOf(a net.Addr) int { return a.(*net.TCPAddr).Port }
@@ -219,9 +224,10 @@ func vers13(b []byte) bool {
 func TestHostMatrix(t *testing.T) {
 	srv, roots := tlsServer(t, true)
 	p := testProber(portOf(srv.Listener.Addr()), roots)
+	p.tiers = map[string]tier{testHost: tierFull}
 	res := p.hostMatrix(context.Background(), testHost, loopback)
-	// plain twice on chrome, then every other strategy once on chrome only
-	if len(res) != len(p.ladder) {
+	// plain twice on chrome, then every other strategy once on chrome only, with plain repeated three times
+	if len(res) != len(p.ladder)+3 {
 		t.Fatalf("%d results", len(res))
 	}
 	for i, r := range res {
@@ -237,7 +243,7 @@ func TestHostMatrix(t *testing.T) {
 	}
 }
 
-// A host that never lets a handshake through is tried with every strategy on every face.
+// A host that never lets a handshake through gets everything its tier has.
 func TestHostMatrixBlocked(t *testing.T) {
 	port := rawServer(t, func(c net.Conn) {
 		// Every piece is read before the reset: a reset in the middle of a plan can fail a setsockopt on macOS, and
@@ -254,8 +260,9 @@ func TestHostMatrixBlocked(t *testing.T) {
 	})
 	p := testProber(port, nil)
 	p.handshake = 3 * time.Second // the pauses of a strategy, then the server's quiet wait
+	p.tiers = map[string]tier{testHost: tierFull}
 	res := p.hostMatrix(context.Background(), testHost, loopback)
-	if want := len(p.ladder) * len(faces); len(res) != want {
+	if want := 2*len(p.ladder) + 4 + 6; len(res) != want { // every strategy on two faces, four on TLS 1.2, six repeats
 		t.Fatalf("%d results, want %d", len(res), want)
 	}
 	for _, r := range res {
@@ -276,7 +283,7 @@ func TestHostMatrixUnreachable(t *testing.T) {
 	ln.Close()
 	p := testProber(port, nil)
 	res := p.hostMatrix(context.Background(), testHost, loopback)
-	if res[0].Outcome != outRefused || len(res[0].Attempts) != 2 || len(res) != len(p.ladder)*len(faces) {
+	if res[0].Outcome != outRefused || len(res[0].Attempts) != 2 || len(res) != 1+len(p.attempts(tierLead, false)) {
 		t.Fatalf("plain: %+v, %d results", res[0], len(res))
 	}
 	for _, r := range res[1:] {
@@ -319,7 +326,7 @@ func TestBigFile(t *testing.T) {
 			}
 		})
 	}
-	if isFreeze("limit", 20<<10) || isFreeze("idle-timeout", 4<<10) || isFreeze("reset", 100<<10) || !isFreeze("reset", 17<<10) || isFreeze("eof", 20<<10) {
+	if isFreeze("limit", 20<<10) || isFreeze("idle-timeout", 4<<10) || isFreeze("reset", 100<<10) || !isFreeze("reset", 17<<10) || isFreeze("eof", 20<<10) || isFreeze("timeout", 20<<10) {
 		t.Error("isFreeze")
 	}
 	if hs := bigHosts(); len(hs) < 8 {
@@ -491,12 +498,13 @@ func TestSuspicious(t *testing.T) {
 }
 
 func TestEnvironment(t *testing.T) {
-	got := matchTools([]string{"explorer.exe", "WinWS.EXE", "chrome.exe", "Tailscaled.exe", "winws.exe", "svchost.exe", "mistgate-clientd.exe", "sing-box"})
+	all := append(slices.Clone(bypassTools), vpnTools...)
+	got := matchTools([]string{"explorer.exe", "WinWS.EXE", "chrome.exe", "Tailscaled.exe", "winws.exe", "svchost.exe", "mistgate-clientd.exe", "sing-box"}, all)
 	if strings.Join(got, ",") != "mistgate-clientd,sing-box,tailscaled,winws" {
 		t.Errorf("tools: %v", got)
 	}
-	for i, n := range bypassTools { // matchTools compares lower-case names
-		if n != strings.ToLower(n) || slices.Index(bypassTools, n) != i {
+	for i, n := range all { // matchTools compares lower-case names
+		if n != strings.ToLower(n) || slices.Index(all, n) != i {
 			t.Errorf("bad or repeated name in the list: %q", n)
 		}
 	}
@@ -505,7 +513,7 @@ func TestEnvironment(t *testing.T) {
 	if l := strings.Join(e.lines(), "\n"); !strings.Contains(l, "Результаты искажены") || !strings.Contains(l, "winws") {
 		t.Errorf("lines: %s", l)
 	}
-	if l := strings.Join((Environment{WinDivert: "not-loaded", Routes: []IfType{newIfType(6)}}).lines(), "\n"); strings.Contains(l, "искажены") || !strings.Contains(l, "6 (Ethernet)") {
+	if l := strings.Join((Environment{WinDivert: "not-loaded", Routes: []IfType{newIfType(6)}}).lines(), "\n"); strings.Contains(l, "искажены") || !strings.Contains(l, "6 (Ethernet") {
 		t.Errorf("clean: %s", l)
 	}
 	for ty, normal := range map[int]bool{6: true, 71: true, 243: true, 244: true, 53: false, 131: false, 23: false} {
@@ -566,7 +574,8 @@ func TestQUIC(t *testing.T) {
 
 func syntheticReport() *Report {
 	rep := &Report{Tool: "mgprobe", Version: version, Time: "2026-01-01T00:00:00Z", OS: "10.0 (build 1)", ElapsedSec: 1, Seed: probeSeed,
-		Environment: Environment{Distorted: true, Reasons: []string{"запущены программы обхода или VPN: warp-svc"}, Tools: []string{"warp-svc"}, WinDivert: "not-loaded"}}
+		Input:       Input{Provider: "Провайдер-тест", Link: "mobile"},
+		Environment: Environment{Distorted: true, Reasons: []string{"запущены программы обхода или VPN: warp-svc"}, Tools: []string{"winws"}, WinDivert: "not-loaded"}}
 	for _, s := range services {
 		for _, h := range s.Hosts {
 			for _, st := range dpi.Ladder() {
@@ -609,14 +618,14 @@ func syntheticReport() *Report {
 func TestSummary(t *testing.T) {
 	text := render(syntheticReport())
 	for _, want := range []string{
-		"Провайдер: ____", "Город: ____", "Домашний или мобильный: ____",
+		"Провайдер: Провайдер-тест", "Город: \n", "Домашний или мобильный: мобильный",
 		"=== Среда ===", "ВНИМАНИЕ. Результаты искажены", "warp-svc",
 		"Контроль: без обхода открывается 3 из 3 хостов",
-		"YouTube: без обхода открывается 0 из 4 хостов, только способами 4",
+		"YouTube: без обхода открывается 0 из 4 хостов, ещё 4 открываются только с обходом",
 		"www.youtube.com: открывается способами: split1 [все лица]",
-		"discord.com: не открывается ничем: адрес недоступен, соединения нет",
-		"t.me: не открывается ничем: соединение есть, но дальше режут",
-		"Discord: без обхода открывается 3 из 4 хостов, не открывается ничем 1",
+		"discord.com: не открывается: адрес недоступен, соединения нет",
+		"t.me: не открывается: соединение есть, но дальше режут (", fmt.Sprintf("), проверено способов: %d\n", len(dpi.Ladder())-1),
+		"Discord: без обхода открывается 3 из 4 хостов, не открывается 1",
 		"Лучшие способы",
 		"oob (ya.ru)",
 		"DoH закрыт по адресам (1.1.1.1, 8.8.8.8), но доступен по именам",
@@ -653,7 +662,8 @@ func TestReportHasNoLocalIdentity(t *testing.T) {
 	rep.MTProto = append(rep.MTProto, testProber(port, nil).mtDC(context.Background(), "DC1", "127.0.0.1", 1)...)
 	rep.Big = append(rep.Big, testProber(port, nil).bigFile(context.Background(), bigFile{"Gone", []string{"https://gone.example/x"}}, map[string][]netip.Addr{"gone.example": loopback})...)
 	// the real local checks, whose output goes into the report as numbers and words from fixed lists
-	rep.Environment.Tools = matchTools(func() []string { l, _ := listProcesses(); return l }())
+	procs, _ := listProcesses()
+	rep.Environment.Tools, rep.Environment.VPN = matchTools(procs, bypassTools), matchTools(procs, vpnTools)
 	if types, err := defaultRouteTypes(); err == nil {
 		for _, ty := range types {
 			rep.Environment.Routes = append(rep.Environment.Routes, newIfType(ty))
@@ -686,7 +696,7 @@ func TestReportHasNoLocalIdentity(t *testing.T) {
 		}
 	}
 	// A name that is only a piece of the fixed vocabulary (a tool from the list, an interface type word) may appear.
-	vocabulary := strings.ToLower(strings.Join(bypassTools, " "))
+	vocabulary := strings.ToLower(strings.Join(bypassTools, " ") + " " + strings.Join(vpnTools, " "))
 	for _, w := range ifTypeWords {
 		vocabulary += " " + strings.ToLower(w)
 	}

@@ -92,8 +92,8 @@ func TestLaddersGoThroughTheWholeList(t *testing.T) {
 }
 
 // The caller repeats the network every few minutes, which ends the marks of names that are down. The next ladder still
-// starts where the last one stopped, or the ones after the fourth would never be tried.
-func TestTheSameNetworkToldAgainKeepsThePlaceInTheList(t *testing.T) {
+// takes what the ones before it have not tried, or the ones after the fourth would never be tried.
+func TestTheSameNetworkToldAgainKeepsWhatWasTried(t *testing.T) {
 	list := ladderOf("ru")
 	l := newLab(t, broken, patient)
 	for i := range 3 {

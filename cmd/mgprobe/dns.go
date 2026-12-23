@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +36,8 @@ type DoHStatus struct {
 	Name   string `json:"name"`
 	ByAddr bool   `json:"by_addr"`
 	OK     bool   `json:"ok"`
-	Error  string `json:"error,omitempty"`
+	Error  string `json:"error,omitempty"`  // the outcome
+	Detail string `json:"detail,omitempty"` // of it
 }
 
 var bogusNets = func() (n []netip.Prefix) {
@@ -70,6 +72,17 @@ func stubKind(a netip.Addr) string {
 	return ""
 }
 
+var sharedSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// shownAddr is an address as the report writes it. A resolver on a router may answer with an address of the local
+// network, and that does not leave the machine: only its kind is written.
+func shownAddr(a netip.Addr) string {
+	if a.IsPrivate() || a.IsLinkLocalUnicast() || sharedSpace.Contains(a) {
+		return "<" + stubKind(a) + ">"
+	}
+	return a.String()
+}
+
 // probeDoH asks every endpoint for a neutral name, all at once, and keeps the ones that answer.
 func (p *prober) probeDoH(ctx context.Context) []DoHStatus {
 	st := make([]DoHStatus, len(p.doh))
@@ -80,7 +93,7 @@ func (p *prober) probeDoH(ctx context.Context) []DoHStatus {
 			defer wg.Done()
 			st[i] = DoHStatus{Name: ep.Name, ByAddr: ep.ByAddr}
 			if _, err := p.dohQuery(ctx, ep.URL, "example.com"); err != nil {
-				_, st[i].Error = classify(err)
+				st[i].Error, st[i].Detail = classify(err)
 				return
 			}
 			st[i].OK = true
@@ -99,16 +112,16 @@ func (p *prober) probeDoH(ctx context.Context) []DoHStatus {
 func (p *prober) resolve(ctx context.Context, name string) DNSResult {
 	r := DNSResult{Name: name, System: []string{}, DoH: []string{}}
 	sctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	sys, err := net.DefaultResolver.LookupNetIP(sctx, "ip4", name)
+	sys, err := p.system(sctx, name)
 	cancel()
 	if err != nil {
 		_, r.SystemErr = classify(err)
 	}
 	for _, a := range sys {
 		a = a.Unmap()
-		r.System = append(r.System, a.String())
+		r.System = append(r.System, shownAddr(a))
 		if suspicious(a) {
-			r.Suspect = append(r.Suspect, a.String())
+			r.Suspect = append(r.Suspect, shownAddr(a))
 		}
 	}
 	doh := []netip.Addr{}
@@ -143,6 +156,10 @@ func (p *prober) resolve(ctx context.Context, name string) DNSResult {
 		r.Verdict = compareSets(r.System, r.DoH)
 	}
 	switch {
+	// The provider's resolver may answer with a page of its own at a public address, and then nothing opens. When
+	// DNS over HTTPS says otherwise, its answer is taken; for a site with many addresses either one serves.
+	case r.Verdict == "differ" && !strings.HasPrefix(r.DoHFrom, "udp "):
+		r.Used, r.addrs = "doh", doh
 	case sysOK:
 		r.Used, r.addrs = "system", parseAddrs(r.System)
 	case len(doh) > 0:
@@ -186,6 +203,28 @@ func parseAddrs(s []string) (out []netip.Addr) {
 		}
 	}
 	return
+}
+
+// markBlockPage finds what looks like the provider's own page behind forged answers: one address given, alone, for
+// several domains whose real addresses are others. A single such answer proves nothing: a site may have an address per
+// region. The probe then goes to the real addresses, even when only a public resolver over plain UDP named them.
+func markBlockPage(dns []DNSResult) {
+	domains := map[string]map[string]bool{}
+	forged := func(d DNSResult) bool { return d.Verdict == "differ" && len(d.System) == 1 }
+	for _, d := range dns {
+		if forged(d) {
+			labels := strings.Split(d.Name, ".")
+			if domains[d.System[0]] == nil {
+				domains[d.System[0]] = map[string]bool{}
+			}
+			domains[d.System[0]][strings.Join(labels[max(0, len(labels)-2):], ".")] = true
+		}
+	}
+	for i, d := range dns {
+		if forged(d) && len(domains[d.System[0]]) > 1 {
+			dns[i].Verdict, dns[i].Used, dns[i].addrs = "system-blockpage", "doh", parseAddrs(d.DoH)
+		}
+	}
 }
 
 func compareSets(a, b []string) string {

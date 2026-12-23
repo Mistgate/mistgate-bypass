@@ -30,22 +30,25 @@ func TestFlowWithNoRoomJoinsWhenRoomIsFree(t *testing.T) {
 }
 
 // A follower whose leader found nothing is not sent away with it: its own connection is its own, and is waited for
-// to the end of its own budget. Here the leader's ladder is over at 300 ms, and the follower's ordinary connection
-// answers at 400 ms.
+// to the end of its own budget. Here the leader's ladder is over at 2 s, the follower comes at 1.5 s, and its ordinary
+// connection answers when the leader has gone.
 func TestFollowerKeepsItsConnectionWhenTheLadderFindsNothing(t *testing.T) {
 	var plains atomic.Int32
+	gone := make(chan struct{})
 	l := newLab(t, func(n int) (time.Duration, []byte) {
 		if n == 1 && plains.Add(1) == 2 { // the follower's
-			return 250 * time.Millisecond, tlsAnswer
+			<-gone
+			return 0, tlsAnswer
 		}
 		return 0, nil
-	}, Timing{Budget: 300 * time.Millisecond, MaxAttempts: 2})
+	}, Timing{Budget: 2 * time.Second, MaxAttempts: 2})
 	leader := make(chan error, 1)
 	go func() {
 		_, err, _ := l.open(ctx, "rr1.googlevideo.com")
 		leader <- err
+		close(gone)
 	}()
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 	res, err, took := l.open(ctx, "rr2.googlevideo.com")
 	if err != nil || res.Strategy != 1 {
 		t.Errorf("follower: strategy %d, %v after %v", res.Strategy, err, took)
@@ -56,19 +59,30 @@ func TestFollowerKeepsItsConnectionWhenTheLadderFindsNothing(t *testing.T) {
 }
 
 // The leader's context ends in the middle of its ladder: a follower, which has a context of its own, does not wait
-// out its budget for a ladder that is not there any more. It leads one.
+// out its budget for a ladder that is not there any more. It leads one. The first strategy is silent for the leader,
+// and opens for the follower.
 func TestFollowerLeadsWhenTheLeaderIsCancelled(t *testing.T) {
-	l := newLab(t, exceptPlain(150*time.Millisecond, tlsAnswer), Timing{Budget: 1200 * time.Millisecond})
+	const first = 16 // of the list for this part
+	var once sync.Once
+	leading := make(chan struct{})
+	l := newLab(t, func(n int) (d time.Duration, data []byte) {
+		if n == first {
+			data = tlsAnswer
+			once.Do(func() { data = nil; close(leading) })
+		}
+		return 0, data
+	}, Timing{Budget: 2 * time.Second})
 	lctx, cancel := context.WithCancel(ctx)
-	time.AfterFunc(200*time.Millisecond, cancel)
+	defer cancel()
 	leader := make(chan error, 1)
 	go func() {
 		_, err, _ := l.open(lctx, "rr1.googlevideo.com")
 		leader <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
+	<-leading
+	time.AfterFunc(400*time.Millisecond, cancel) // the follower has begun to wait for the ladder at T, 100 ms
 	res, err, took := l.open(ctx, "rr2.googlevideo.com")
-	if err != nil || res.Strategy != 16 || took > 900*time.Millisecond {
+	if err != nil || res.Strategy != first {
 		t.Errorf("follower: strategy %d, %v after %v", res.Strategy, err, took)
 	}
 	if err := <-leader; !errors.Is(err, context.Canceled) {

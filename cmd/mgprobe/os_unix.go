@@ -5,10 +5,13 @@ package main
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"os"
 	"os/exec"
 	"path"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -54,13 +57,28 @@ func listProcesses() ([]string, error) {
 	return names, nil
 }
 
-// defaultRouteTypes asks the routing table which interface a packet to a public address would leave through, for one
-// address from each half of the address space, and turns the name of the interface into a type: only the type leaves
-// this function. Nothing is sent.
-func defaultRouteTypes() ([]int, error) {
+// keepAwake keeps a Mac from falling asleep by itself until the returned function is called; -w ends the helper
+// with the program in any case. Linux has no tool to count on: there a sleep is noticed afterwards, see watchClock.
+func keepAwake() func() {
+	if runtime.GOOS != "darwin" {
+		return func() {}
+	}
+	c := exec.Command("caffeinate", "-i", "-w", strconv.Itoa(os.Getpid()))
+	if c.Start() != nil {
+		return func() {}
+	}
+	return func() {
+		c.Process.Kill()
+		c.Wait()
+	}
+}
+
+// routeTypes asks the routing table which interface a packet to each address would leave through, and turns the
+// name of the interface into a type: only the type leaves this function. Nothing is sent.
+func routeTypes(addrs []netip.Addr) ([]int, error) {
 	var out []int
-	for _, a := range []string{"8.8.8.8", "200.1.1.1"} {
-		name, err := routeInterface(a)
+	for _, a := range addrs {
+		name, err := routeInterface(a.String())
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +130,7 @@ func ifTypeOfName(name string) int {
 		return 71
 	case strings.HasPrefix(name, "en"), strings.HasPrefix(name, "eth"), strings.HasPrefix(name, "bridge"):
 		return 6
-	case strings.HasPrefix(name, "pdp_ip"), strings.HasPrefix(name, "rmnet"), strings.HasPrefix(name, "wwan"):
+	case strings.HasPrefix(name, "pdp_ip"), strings.HasPrefix(name, "rmnet"), strings.HasPrefix(name, "ww"):
 		return 243
 	case strings.HasPrefix(name, "lo"):
 		return 24

@@ -5,6 +5,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -45,18 +47,36 @@ func listProcesses() ([]string, error) {
 	return names, nil
 }
 
-// defaultRouteTypes asks the routing table which interface a packet to a public address would leave through,
-// for one address from each half of the address space (so a 0.0.0.0/1 + 128.0.0.0/1 pair is seen too), and
-// returns the types of those interfaces. Nothing is sent. Only the type number leaves this function.
-func defaultRouteTypes() ([]int, error) {
+// keepAwake asks Windows not to fall asleep by itself until the returned function is called. It needs no rights and
+// ends with the program. The state belongs to a thread, so one is held for it.
+func keepAwake() func() {
+	const continuous, systemRequired = 0x80000000, 0x00000001
+	set := windows.NewLazySystemDLL("kernel32.dll").NewProc("SetThreadExecutionState")
+	done := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		set.Call(continuous | systemRequired)
+		<-done
+		set.Call(continuous)
+	}()
+	return func() { close(done) }
+}
+
+// routeTypes asks the routing table which interface a packet to each address would leave through, and returns the
+// types of those interfaces. Nothing is sent. Only the type number leaves this function.
+func routeTypes(addrs []netip.Addr) ([]int, error) {
 	types, err := adapterTypes()
 	if err != nil {
 		return nil, err
 	}
 	var out []int
-	for _, a := range [][4]byte{{8, 8, 8, 8}, {200, 1, 1, 1}} {
+	for _, a := range addrs {
+		if !a.Is4() {
+			continue
+		}
 		var idx uint32
-		if err := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: a}, &idx); err != nil {
+		if err := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: a.As4()}, &idx); err != nil {
 			return nil, err
 		}
 		t, ok := types[idx]

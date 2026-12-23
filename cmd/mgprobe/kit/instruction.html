@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Проверка сети: инструкция</title>
+<style>
+/* One file with nothing outside it: the archive carries it as «Инструкция.html». The same look as the page of the
+   program (cmd/mgprobe/web/app.css). */
+:root {
+  --bg: #f8f8f6; --surface: #fff; --surface-2: #efefec; --border: #e3e3df; --text: #16161a; --muted: #6b6b73;
+  --accent: #6e50c0; --on-accent: #fff; --accent-soft: #e8e5f9; --accent-text: #45405e; --focus: #5b4cb5;
+  --ok: #00582f; --ok-soft: #dcf3e4; --no: #631e20; --no-soft: #f9e6e8;
+  --warn-soft: rgba(254, 188, 46, .2); --warn-line: rgba(190, 130, 0, .45);
+  --sans: Onest, ui-sans-serif, system-ui, "Segoe UI", Roboto, Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0c0e; --surface: #141417; --surface-2: #1d1d22; --border: #25252b; --text: #f3f3f5; --muted: #8b8b94;
+    --accent: #b8acf2; --on-accent: #0c0c0e; --accent-soft: #201e28; --accent-text: #b8acf2; --focus: #b8acf2;
+    --ok: #7dd3a0; --ok-soft: #243229; --no: #e6a6b0; --no-soft: #362a2c;
+    --warn-soft: rgba(254, 188, 46, .12); --warn-line: rgba(254, 188, 46, .35);
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--text); font: 16px/1.55 var(--sans); -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%; }
+body { margin: 0 auto; padding: 0 20px 40px; max-width: 680px; }
+.top { display: flex; align-items: center; gap: 10px; padding: 20px 0; color: var(--muted); font-size: 14px; }
+.top b { color: var(--text); font-weight: 600; }
+.mark { width: 22px; height: 22px; fill: none; stroke: var(--accent-text); stroke-width: 1.8; stroke-linecap: round; }
+h1 { margin: 16px 0 12px; font-size: 30px; line-height: 1.15; font-weight: 650; letter-spacing: -.02em; text-wrap: balance; }
+h2 { margin: 40px 0 12px; font-size: 21px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; }
+h3 { margin: 0 0 4px; font-size: 17px; line-height: 1.3; font-weight: 600; }
+p { margin: 0 0 10px; }
+b { font-weight: 600; }
+.lede { color: var(--muted); font-size: 18px; }
+.quiet { color: var(--muted); font-size: 14.5px; }
+.card { margin: 0 0 12px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
+.card > :last-child { margin-bottom: 0; }
+.warn { border-color: var(--warn-line); background: var(--warn-soft); }
+
+.facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 20px 0 0; padding: 0; list-style: none; }
+.facts li { padding: 12px 14px; border-radius: 14px; background: var(--surface-2); font-size: 14.5px; line-height: 1.35; }
+.facts b { display: block; font-size: 16px; }
+
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.two .card { margin: 0; }
+.list { margin: 8px 0 0; padding: 0; list-style: none; font-size: 15px; }
+.list li { position: relative; margin-bottom: 7px; padding-left: 26px; line-height: 1.4; }
+.list li::before { content: ""; position: absolute; left: 0; top: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--ok-soft) center / 12px no-repeat; }
+.yes li::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.3 5 8.6l4.5-5' fill='none' stroke='%2300582f' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.no li::before { background-color: var(--no-soft); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='m3.3 3.3 5.4 5.4m0-5.4L3.3 8.7' fill='none' stroke='%23631e20' stroke-width='1.7' stroke-linecap='round'/%3E%3C/svg%3E"); }
+@media (prefers-color-scheme: dark) {
+  .yes li::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.3 5 8.6l4.5-5' fill='none' stroke='%237dd3a0' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+  .no li::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='m3.3 3.3 5.4 5.4m0-5.4L3.3 8.7' fill='none' stroke='%23e6a6b0' stroke-width='1.7' stroke-linecap='round'/%3E%3C/svg%3E"); }
+}
+
+/* The three systems: radio buttons that work without scripts; the script only picks the reader's own. */
+.os { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 16px; padding: 4px; border-radius: 14px; background: var(--surface-2); }
+.pick { position: absolute; opacity: 0; pointer-events: none; }
+.os label { display: grid; place-items: center; height: 44px; border-radius: 10px; color: var(--muted); font-weight: 600; cursor: pointer; }
+#os-win:checked ~ .os [for=os-win], #os-mac:checked ~ .os [for=os-mac], #os-lin:checked ~ .os [for=os-lin] { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+#os-win:focus-visible ~ .os [for=os-win], #os-mac:focus-visible ~ .os [for=os-mac], #os-lin:focus-visible ~ .os [for=os-lin] { outline: 2px solid var(--focus); outline-offset: 2px; }
+.steps { display: none; margin: 0; padding: 0; list-style: none; counter-reset: step; }
+#os-win:checked ~ .win, #os-mac:checked ~ .mac, #os-lin:checked ~ .lin { display: block; }
+.steps > li { position: relative; margin-bottom: 12px; padding: 16px 18px 16px 62px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); counter-increment: step; }
+.steps > li::before { content: counter(step); position: absolute; left: 16px; top: 14px; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); font-weight: 650; }
+.steps > li > :last-child { margin-bottom: 0; }
+figure { margin: 12px 0; }
+figure svg { display: block; width: 100%; max-width: 380px; height: auto; border-radius: 12px; }
+figcaption { margin-top: 6px; color: var(--muted); font-size: 14px; }
+code, pre { font-family: var(--mono); font-size: 13.5px; }
+code { padding: 2px 6px; border-radius: 6px; background: var(--surface-2); }
+pre { margin: 10px 0; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); overflow-x: auto; }
+details { border-top: 1px solid var(--border); padding: 12px 0; }
+details:last-child { border-bottom: 1px solid var(--border); }
+summary { font-weight: 600; cursor: pointer; }
+details p { margin: 8px 0 0; }
+footer { margin-top: 32px; color: var(--muted); font-size: 13.5px; }
+/* the drawings: system windows as the reader will see them, the place to press ringed */
+svg text { font-family: system-ui, "Segoe UI", Roboto, Arial, sans-serif; }
+.ring { fill: none; stroke: #ffb020; stroke-width: 3; }
+.tip rect { fill: #ffb020; }
+.tip text { fill: #1a1400; font-size: 11px; font-weight: 700; }
+@media (max-width: 560px) {
+  body { padding: 0 16px 32px; }
+  h1 { font-size: 26px; }
+  .facts, .two { grid-template-columns: 1fr; }
+  .facts li { display: flex; gap: 6px; align-items: baseline; }
+  .steps > li { padding: 56px 16px 16px; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="15" r="2.2"/><path d="M3 15h2.2a6.8 6.8 0 0 1 13.6 0H21"/></svg>
+  <span><b>Mistgate</b> · проверка сети</span>
+</header>
+
+<main>
+<h1>Как запустить проверку сети</h1>
+<p class="lede">Эта программа проверяет, какими способами у вас открываются YouTube, Discord, Telegram и другие сервисы. По её отчёту станет понятно, что работает именно у вашего провайдера.</p>
+<ul class="facts">
+  <li><b>От 1 до 7 минут</b> и пара нажатий</li>
+  <li><b>Ничего не ставит</b> и не меняет настройки</li>
+  <li><b>Сама не отправляет</b> отчёт никуда</li>
+</ul>
+
+<h2>Что попадёт в отчёт</h2>
+<div class="two">
+  <div class="card">
+    <h3>Записывает</h3>
+    <ul class="list yes">
+      <li>Провайдер, город, домашний или мобильный интернет и ответ про роутер: то, что вы впишете и выберете</li>
+      <li>Какие сервисы открылись и каким способом, скорость загрузки</li>
+      <li>Время проверки, версию системы и вид подключения (кабель или Wi-Fi)</li>
+      <li>Названия запущенных VPN и программ обхода из нашего списка; антивирус, если он проверяет сайты</li>
+      <li>Адреса сайтов от DNS провайдера и ближайшие серверы Discord. По ним можно понять примерный регион</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Не записывает</h3>
+    <ul class="list no">
+      <li>Ваше имя и название компьютера</li>
+      <li>Ваш адрес в сети (IP)</li>
+      <li>Файлы, пароли, историю браузера</li>
+      <li>Список всех ваших программ</li>
+      <li>Ничего из ваших аккаунтов: программа в них не входит</li>
+    </ul>
+  </div>
+</div>
+<p class="quiet" style="margin-top:12px">Отчёт это обычный текстовый файл. Перед отправкой его можно открыть и прочитать.</p>
+
+<h2>Что увидит провайдер</h2>
+<div class="card">
+  <p>Программа несколько сотен раз попробует открыть YouTube, Discord, Telegram и несколько десятков других адресов. Провайдер видит такие попытки. Трафика обычно до 20 МБ.</p>
+  <p class="quiet">На мобильном интернете оператор может после этого ненадолго ограничить связь. Может помочь режим полёта на телефоне: включите и выключите.</p>
+</div>
+
+<h2>Что делать</h2>
+<p class="card warn" id="phone" hidden>Вы читаете это с телефона. Программа запускается на компьютере: откройте архив там.</p>
+<input class="pick" type="radio" name="os" id="os-win" checked>
+<input class="pick" type="radio" name="os" id="os-mac">
+<input class="pick" type="radio" name="os" id="os-lin">
+<div class="os"><label for="os-win">Windows</label><label for="os-mac">macOS</label><label for="os-lin">Linux</label></div>
+
+<ol class="steps win">
+  <li>
+    <h3>Распакуйте архив</h3>
+    <p>Нажмите на архив правой кнопкой и выберите «Извлечь всё», затем «Извлечь». Появится папка «Проверка сети Mistgate».</p>
+  </li>
+  <li>
+    <h3>Выключите VPN и программы обхода</h3>
+    <p>Если у вас работает VPN, zapret, GoodbyeDPI или что-то похожее, закройте их на время проверки. Потом можно включить обратно.</p>
+    <p class="quiet">Обход или VPN на роутере тоже мешает. Отключите его, а если не получается, отметьте это на странице программы.</p>
+  </li>
+  <li>
+    <h3>Запустите «Проверка сети»</h3>
+    <p>Откройте папку и дважды щёлкните по файлу «Проверка сети».</p>
+    <p class="quiet">У вас ноутбук на процессоре Snapdragon? Если программа не запустилась, возьмите такую же из папки «Для Windows на ARM».</p>
+  </li>
+  <li>
+    <h3>Если появилось синее окно, нажмите «Подробнее»</h3>
+    <p>Windows показывает его для новых программ, у которых нет платной подписи издателя. Защиту и антивирус отключать не нужно.</p>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="Синее окно «Система Windows защитила ваш компьютер». Под текстом ссылка «Подробнее», она обведена.">
+        <rect width="360" height="212" fill="#0063b1"/>
+        <text x="20" y="38" fill="#fff" font-size="15.5" font-weight="600">Система Windows защитила ваш компьютер</text>
+        <text fill="#fff" font-size="11.5"><tspan x="20" y="64">Фильтр SmartScreen в Microsoft Defender предотвратил</tspan><tspan x="20" y="80">запуск неопознанного приложения, которое может</tspan><tspan x="20" y="96">подвергнуть компьютер риску.</tspan></text>
+        <text x="20" y="120" fill="#fff" font-size="11.5" text-decoration="underline">Подробнее</text>
+        <rect class="ring" x="12" y="104" width="76" height="24" rx="6"/>
+        <g class="tip"><rect x="96" y="106" width="76" height="20" rx="10"/><text x="134" y="120" text-anchor="middle">Нажмите</text></g>
+        <rect x="240" y="170" width="100" height="26" fill="none" stroke="#fff" stroke-width="1.5"/>
+        <text x="290" y="187.500" fill="#fff" font-size="11.5" text-anchor="middle">Не выполнять</text>
+      </svg>
+    </figure>
+  </li>
+  <li>
+    <h3>Затем «Выполнить в любом случае»</h3>
+    <p>После «Подробнее» внизу появится вторая кнопка.</p>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="То же синее окно. Внизу появилась кнопка «Выполнить в любом случае», она обведена.">
+        <rect width="360" height="212" fill="#0063b1"/>
+        <text x="20" y="38" fill="#fff" font-size="15.5" font-weight="600">Система Windows защитила ваш компьютер</text>
+        <text fill="#fff" font-size="11.5"><tspan x="20" y="64">Фильтр SmartScreen в Microsoft Defender предотвратил</tspan><tspan x="20" y="80">запуск неопознанного приложения, которое может</tspan><tspan x="20" y="96">подвергнуть компьютер риску.</tspan></text>
+        <text fill="#fff" font-size="11.5"><tspan x="20" y="122">Приложение: Проверка сети.exe</tspan><tspan x="20" y="138">Издатель: Неизвестный издатель</tspan></text>
+        <rect x="56" y="170" width="176" height="26" fill="none" stroke="#fff" stroke-width="1.5"/>
+        <text x="144" y="187.500" fill="#fff" font-size="11.5" text-anchor="middle">Выполнить в любом случае</text>
+        <rect class="ring" x="50" y="164" width="188" height="38" rx="6"/>
+        <g class="tip"><rect x="106" y="140" width="76" height="20" rx="10"/><text x="144" y="154" text-anchor="middle">Нажмите</text></g>
+        <rect x="244" y="170" width="100" height="26" fill="none" stroke="#fff" stroke-width="1.5"/>
+        <text x="294" y="187.500" fill="#fff" font-size="11.5" text-anchor="middle">Не выполнять</text>
+      </svg>
+    </figure>
+  </li>
+  <li>
+    <h3>Нажмите «Начать проверку»</h3>
+    <p>Откроется чёрное окно программы и страница в браузере. На странице впишите провайдера и город и нажмите «Начать проверку». Чёрное окно не закрывайте: оно закроется само, когда вы закроете страницу. Крышку ноутбука во время проверки не закрывайте.</p>
+  </li>
+</ol>
+
+<ol class="steps mac">
+  <li>
+    <h3>Распакуйте архив</h3>
+    <p>Дважды щёлкните по архиву. Рядом появится папка «Проверка сети Mistgate».</p>
+  </li>
+  <li>
+    <h3>Выключите VPN и программы обхода</h3>
+    <p>Если у вас работает VPN или программа обхода блокировок, выключите их на время проверки. Потом можно включить обратно.</p>
+    <p class="quiet">Обход или VPN на роутере тоже мешает. Отключите его, а если не получается, отметьте это на странице программы.</p>
+  </li>
+  <li>
+    <h3>Запустите «Проверка сети» и нажмите «Готово»</h3>
+    <p>Откройте папку и дважды щёлкните по программе «Проверка сети». В первый раз Mac её не откроет и покажет такое окно. Нажмите «Готово». В Корзину перемещать не нужно.</p>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="Окно macOS: приложение «Проверка сети» не открыто. Две кнопки: «Переместить в Корзину» и «Готово». Обведена «Готово».">
+        <rect width="360" height="212" fill="#c9c9ce"/>
+        <rect x="50" y="14" width="260" height="164" rx="18" fill="#f4f4f5"/>
+        <path d="M180 30l15 27h-30z" fill="#f5b400"/><rect x="178.800" y="39" width="2.400" height="10" rx="1.200" fill="#fff"/><circle cx="180" cy="52.500" r="1.400" fill="#fff"/>
+        <text fill="#1d1d1f" font-size="12.5" font-weight="700" text-anchor="middle"><tspan x="180" y="80">Приложение «Проверка сети»</tspan><tspan x="180" y="96">не открыто</tspan></text>
+        <text fill="#1d1d1f" font-size="10.5" text-anchor="middle"><tspan x="180" y="116">Apple не удалось проверить, что в нём нет</tspan><tspan x="180" y="130">вредоносного ПО.</tspan></text>
+        <rect x="66" y="140" width="146" height="28" rx="8" fill="#dcdce0"/>
+        <text x="139" y="158" fill="#1d1d1f" font-size="11" text-anchor="middle">Переместить в Корзину</text>
+        <rect x="220" y="140" width="74" height="28" rx="8" fill="#dcdce0"/>
+        <text x="257" y="158" fill="#1d1d1f" font-size="11" text-anchor="middle">Готово</text>
+        <rect class="ring" x="215" y="135" width="84" height="38" rx="11"/>
+        <g class="tip"><rect x="219" y="184" width="76" height="20" rx="10"/><text x="257" y="198" text-anchor="middle">Нажмите</text></g>
+      </svg>
+    </figure>
+  </li>
+  <li>
+    <h3>Откройте настройки и нажмите «Всё равно открыть»</h3>
+    <p>Нажмите на значок яблока в левом верхнем углу экрана, затем «Системные настройки», затем «Конфиденциальность и безопасность». Прокрутите вниз до раздела «Безопасность»: там будет строка про «Проверка сети» и кнопка.</p>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="Системные настройки, «Конфиденциальность и безопасность», раздел «Безопасность». Строка о том, что «Проверка сети» заблокировано, и обведённая кнопка «Всё равно открыть».">
+        <rect width="360" height="212" fill="#c9c9ce"/>
+        <rect x="14" y="14" width="332" height="184" rx="12" fill="#f4f4f5"/>
+        <circle cx="30" cy="30" r="4.500" fill="#ff5f57"/><circle cx="44" cy="30" r="4.500" fill="#febc2e"/><circle cx="58" cy="30" r="4.500" fill="#28c840"/>
+        <text x="190" y="34" fill="#1d1d1f" font-size="11.5" font-weight="700" text-anchor="middle">Конфиденциальность и безопасность</text>
+        <rect x="28" y="50" width="304" height="20" rx="6" fill="#e6e6ea"/><rect x="28" y="74" width="304" height="20" rx="6" fill="#e6e6ea"/>
+        <text x="28" y="116" fill="#6e6e73" font-size="11" font-weight="700">Безопасность</text>
+        <rect x="28" y="124" width="304" height="62" rx="8" fill="#fff"/>
+        <text fill="#1d1d1f" font-size="10.5"><tspan x="38" y="142">Приложение «Проверка сети» заблокировано</tspan><tspan x="38" y="156">для защиты Mac.</tspan></text>
+        <rect x="206" y="160" width="118" height="20" rx="6" fill="#e6e6ea"/>
+        <text x="265" y="174" fill="#1d1d1f" font-size="10.5" text-anchor="middle">Всё равно открыть</text>
+        <rect class="ring" x="200" y="155" width="130" height="30" rx="9"/>
+        <g class="tip"><rect x="118" y="160" width="76" height="20" rx="10"/><text x="156" y="174" text-anchor="middle">Нажмите</text></g>
+      </svg>
+      <figcaption>Кнопка видна примерно час после попытки открыть программу. Если её нет, повторите предыдущий шаг.</figcaption>
+    </figure>
+  </li>
+  <li>
+    <h3>Подтвердите: «Всё равно открыть» и пароль</h3>
+    <p>Mac спросит ещё раз. Нажмите «Всё равно открыть», затем введите пароль, с которым входите в Mac, или приложите палец. Так нужно сделать только один раз.</p>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="Окно macOS с вопросом, открыть ли «Проверка сети». Обведена кнопка «Всё равно открыть».">
+        <rect width="360" height="212" fill="#c9c9ce"/>
+        <rect x="50" y="14" width="260" height="164" rx="18" fill="#f4f4f5"/>
+        <path d="M180 30l15 27h-30z" fill="#f5b400"/><rect x="178.800" y="39" width="2.400" height="10" rx="1.200" fill="#fff"/><circle cx="180" cy="52.500" r="1.400" fill="#fff"/>
+        <text x="180" y="82" fill="#1d1d1f" font-size="12.5" font-weight="700" text-anchor="middle">Открыть «Проверка сети»?</text>
+        <text fill="#1d1d1f" font-size="10.5" text-anchor="middle"><tspan x="180" y="102">Apple не удалось проверить, что в нём нет</tspan><tspan x="180" y="116">вредоносного ПО.</tspan></text>
+        <rect x="66" y="140" width="130" height="28" rx="8" fill="#dcdce0"/>
+        <text x="131" y="158" fill="#1d1d1f" font-size="11" text-anchor="middle">Всё равно открыть</text>
+        <rect x="204" y="140" width="90" height="28" rx="8" fill="#dcdce0"/>
+        <text x="249" y="158" fill="#1d1d1f" font-size="11" text-anchor="middle">Готово</text>
+        <rect class="ring" x="61" y="135" width="140" height="38" rx="11"/>
+        <g class="tip"><rect x="93" y="184" width="76" height="20" rx="10"/><text x="131" y="198" text-anchor="middle">Нажмите</text></g>
+      </svg>
+    </figure>
+  </li>
+  <li>
+    <h3>Нажмите «Начать проверку»</h3>
+    <p>В браузере откроется страница. Впишите провайдера и город и нажмите «Начать проверку». Окна у самой программы нет: всё происходит в браузере. Она закроется сама, когда вы закроете страницу. Крышку ноутбука во время проверки не закрывайте.</p>
+  </li>
+</ol>
+
+<ol class="steps lin">
+  <li>
+    <h3>Распакуйте архив</h3>
+    <p>Нажмите на архив правой кнопкой и выберите «Распаковать». Появится папка «Проверка сети Mistgate».</p>
+  </li>
+  <li>
+    <h3>Выключите VPN и программы обхода</h3>
+    <p>Если у вас работает VPN, zapret или что-то похожее, остановите их на время проверки. Потом можно включить обратно.</p>
+    <p class="quiet">Обход или VPN на роутере тоже мешает. Отключите его, а если не получается, отметьте это на странице программы.</p>
+  </li>
+  <li>
+    <h3>Разрешите запуск и запустите</h3>
+    <p>В папке нажмите правой кнопкой на файл <code>proverka-seti</code> и выберите «Запустить как программу». Если такого пункта нет, откройте «Свойства» и включите «Исполняемый как программа», затем попробуйте снова.</p>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="Окно свойств файла proverka-seti. Обведён переключатель «Исполняемый как программа».">
+        <rect width="360" height="150" fill="#c9c9ce"/>
+        <rect x="40" y="14" width="280" height="122" rx="12" fill="#fafafa"/>
+        <text x="180" y="38" fill="#1d1d1f" font-size="12" font-weight="700" text-anchor="middle">Свойства: proverka-seti</text>
+        <rect x="54" y="52" width="252" height="26" rx="6" fill="#ececee"/>
+        <rect x="54" y="90" width="252" height="32" rx="6" fill="#ececee"/>
+        <text x="66" y="110" fill="#1d1d1f" font-size="11">Исполняемый как программа</text>
+        <rect x="262" y="97" width="34" height="18" rx="9" fill="#3584e4"/><circle cx="287" cy="106" r="7" fill="#fff"/>
+        <rect class="ring" x="255" y="91" width="48" height="30" rx="12"/>
+        <g class="tip"><rect x="228" y="66" width="76" height="20" rx="10"/><text x="266" y="80" text-anchor="middle">Включите</text></g>
+      </svg>
+    </figure>
+    <p>Или то же самое в терминале, открытом в этой папке:</p>
+    <pre>chmod +x proverka-seti
+./proverka-seti</pre>
+  </li>
+  <li>
+    <h3>Нажмите «Начать проверку»</h3>
+    <p>В браузере откроется страница. Впишите провайдера и город и нажмите «Начать проверку». Программа закроется сама, когда вы закроете страницу. Крышку ноутбука во время проверки не закрывайте.</p>
+  </li>
+</ol>
+
+<h2>Последний шаг: отправьте отчёт</h2>
+<div class="card">
+  <p>Когда на странице появится «Готово», нажмите <b>«Сохранить файл отчёта»</b>. Файл «Отчёт проверки сети.txt» обычно попадает в папку «Загрузки».</p>
+  <p>Отправьте его тому, кто прислал вам эту программу. В Telegram: нажмите на скрепку, выберите «Файл» и этот файл.</p>
+  <p class="quiet">После этого папку с программой можно удалить: она ничего не устанавливала.</p>
+</div>
+
+<h2>Если что-то не так</h2>
+<details>
+  <summary>Страница в браузере не открылась</summary>
+  <p>В окне программы есть строка с адресом, который начинается с <code>http://127.0.0.1</code>. Скопируйте её в адресную строку браузера. Это адрес на вашем же компьютере, не в интернете.</p>
+  <p>Если окна программы не видно (на Mac его нет), напишите тому, кто прислал программу.</p>
+</details>
+<details>
+  <summary>Антивирус не даёт запустить программу или удалил её</summary>
+  <p>Не отключайте антивирус и защиту системы. Напишите тому, кто прислал программу: он подскажет, что делать.</p>
+</details>
+<details>
+  <summary>Написано, что результат не годится</summary>
+  <p>На странице написано почему: например, работал VPN или программа обхода, компьютер засыпал или пропал интернет. Исправьте это и нажмите «Повторить проверку». Если такой кнопки нет, сегодня не повторяйте: сохраните отчёт и отправьте.</p>
+</details>
+<details>
+  <summary>Страница закрыта раньше времени</summary>
+  <p>Ничего страшного: проверка идёт дальше и без страницы. Через несколько минут файл «Отчёт проверки сети.txt» появится в папке рядом с программой, а на Mac в домашней папке. Если его там нет, запустите программу ещё раз.</p>
+</details>
+</main>
+
+<footer>Mistgate. Программа работает на вашем компьютере и отчёт никуда не отправляет.</footer>
+
+<script>
+// Show the steps of the reader's own system; on a phone, say that the program runs on a computer.
+(function () {
+  var ua = navigator.userAgent, phone = /Android|iPhone|iPad|iPod/.test(ua);
+  var os = phone ? '' : /Windows/.test(ua) ? 'win' : /Macintosh|Mac OS X/.test(ua) ? 'mac' : /Linux|X11|CrOS/.test(ua) ? 'lin' : '';
+  if (/^#(win|mac|lin)$/.test(location.hash)) os = location.hash.slice(1); // a link may name the system
+  if (os) document.getElementById('os-' + os).checked = true;
+  document.getElementById('phone').hidden = !phone;
+})();
+</script>
+</body>
+</html>

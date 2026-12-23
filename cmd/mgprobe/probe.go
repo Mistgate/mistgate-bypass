@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -24,24 +27,75 @@ type prober struct {
 	alive     []dohEndpoint // the endpoints that answered the reachability probe
 	dohClient *http.Client
 	ladder    []dpi.Strategy
+	lead      []dpi.Strategy  // the leading strategies, see strategies.go
+	tiers     map[string]tier // how much of the ladder a host gets
+	voice     voiceConfig
+	canFake   bool // the system can send a decoy, see fake.go
 	dial      time.Duration
 	handshake time.Duration
 	response  time.Duration
 	mt        time.Duration // wait for the messenger answer
 	freeze    time.Duration // silence that ends a download
+	quiet     time.Duration // silence that breaks off the answer of a page
 
-	mu  sync.Mutex
-	out io.Writer // progress lines
+	// The pace of the run, see pace.go.
+	gap          time.Duration // between two attempts to one address
+	together     int           // hosts of the matrix at a time
+	faces        []face        // the faces of the matrix
+	orderSeed    int64         // of this run's order of the strategies
+	watched      []string      // hosts of which one opens while there is a line
+	watchEvery   time.Duration // between two looks at them
+	recheck      time.Duration // before the next look, after a failed one
+	tick         time.Duration // between two looks at the clock
+	clock        func() time.Time
+	system       func(ctx context.Context, name string) ([]netip.Addr, error) // the system resolver
+	t0           time.Time                                                    // the start of the run
+	fakeLimit    int                                                          // connections of the decoy experiment
+	fakeControls int                                                          // of them for the control host
+	fakeBlocked  int                                                          // blocked hosts it is tried on
+
+	mu          sync.Mutex
+	next        map[string]time.Time // when an address may be tried again
+	dials       map[string]int
+	cut         *Interruption
+	progress    func(Progress) // called one at a time; may be nil
+	done, total int
+	left        map[string]int // units each stage still has to report
 }
 
-func newProber(out io.Writer) *prober {
+// Progress is one step of a run: which part of it moved, how far the whole run is, and a line for a person.
+type Progress struct {
+	Stage       string // env, dns, tls, big, quic, mtproto, voice-tls, voice-udp, voice-hold, speed or fake
+	Done, Total int
+	Text        string // empty when only the count moved
+}
+
+// Input is what the person who runs the probe says about the connection; every field may be empty.
+type Input struct {
+	Provider string `json:"provider"`
+	City     string `json:"city"`
+	Link     string `json:"link"`   // home, mobile or empty
+	Filter   string `json:"filter"` // a bypass or filter the program cannot see: yes, no, unknown or empty
+}
+
+func newProber(progress func(Progress)) *prober {
+	ladder := probeLadder()
 	return &prober{
-		port: 443, doh: dohEndpoints, out: out, ladder: dpi.LadderSeed(probeSeed),
-		dial: dialTimeout, handshake: handshakeTime, response: responseTime, mt: mtprotoTime, freeze: freezeIdle,
+		port: 443, doh: dohEndpoints, progress: progress, ladder: ladder, lead: leading(ladder), tiers: hostTiers,
+		voice: defaultVoice(), canFake: dpi.CanFake, left: map[string]int{},
+		dial: dialTimeout, handshake: handshakeTime, response: responseTime, mt: mtprotoTime, freeze: freezeIdle, quiet: idleTime,
+		gap: homeGap, together: 64, faces: faces, watched: services[0].Hosts, watchEvery: watchEvery, recheck: recheck, tick: time.Second,
+		clock: func() time.Time { return time.Now().Round(0) }, // Round drops the monotonic reading: the wall clock is wanted
+		system: func(ctx context.Context, name string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
+		},
+		t0: time.Now(), next: map[string]time.Time{}, dials: map[string]int{},
+		fakeLimit: fakeLimit, fakeControls: fakeControls, fakeBlocked: fakeBlocked,
 		dohClient: &http.Client{
 			Transport: &http.Transport{ // no proxy: the probe must show the network, not a configured detour
 				Proxy:               nil,
 				DialContext:         (&net.Dialer{Timeout: dohTime}).DialContext,
+				ForceAttemptHTTP2:   true, // a dialer of our own switches HTTP/2 off, and Quad9 refuses without it
 				TLSHandshakeTimeout: dohTime,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -49,11 +103,31 @@ func newProber(out io.Writer) *prober {
 	}
 }
 
-func (p *prober) logf(format string, a ...any) {
+// expect adds a stage of n units to the run.
+func (p *prober) expect(stage string, n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Fprintf(p.out, format+"\n", a...)
+	p.left[stage] += n
+	p.total += n
 }
+
+// emit counts up to n units of the stage as done and reports the line, if there is one.
+func (p *prober) emit(stage string, n int, text string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n = max(0, min(n, p.left[stage]))
+	p.left[stage] -= n
+	p.done += n
+	if p.progress != nil && (text != "" || n > 0) {
+		p.progress(Progress{Stage: stage, Done: p.done, Total: p.total, Text: text})
+	}
+}
+
+// logf reports one finished unit of the stage.
+func (p *prober) logf(stage, format string, a ...any) { p.emit(stage, 1, fmt.Sprintf(format, a...)) }
+
+// finish counts whatever a stage did not need.
+func (p *prober) finish(stage string) { p.emit(stage, int(^uint(0)>>1), "") }
 
 // TLSResult is one connection to one host with one face and one strategy.
 type TLSResult struct {
@@ -72,6 +146,11 @@ type TLSResult struct {
 	ReadMs   int64    `json:"read_ms,omitempty"` // headers to the end of reading
 	Kbps     int64    `json:"kbit_per_s,omitempty"`
 	End      string   `json:"end,omitempty"` // why reading stopped: eof, limit, timeout or an outcome
+
+	AtMs      int64  `json:"at_ms"`                // start of the connection, from the start of the run
+	ConnectMs int64  `json:"connect_ms,omitempty"` // the TCP connect
+	Again     bool   `json:"again,omitempty"`      // the ordinary connection repeated between strategies
+	Inspector string `json:"inspector,omitempty"`  // the certificate came from this antivirus or filter
 }
 
 // fetchReq describes one attempt.
@@ -80,15 +159,34 @@ type fetchReq struct {
 	IPs        []netip.Addr
 	Face       face
 	Strat      dpi.Strategy
+	Port       int           // 0: the prober's
+	Wait       time.Duration // for a fake: how long the decoy is given to leave
+	Body       io.Writer     // where the body goes, if the caller wants it
 	Limit      int64         // body bytes to read at most
 	Total      time.Duration // body reading time at most
 	Idle       time.Duration // no data for this long ends the reading; at least Total means no separate limit
+	Partial    bool          // an answer that breaks off still counts: the speed and hosting checks judge it themselves
+	Agent      string        // User-Agent; empty: the browser's
 }
 
 // fetch does one full attempt: connect, handshake with the strategy and face, GET, read the body.
-func (p *prober) fetch(ctx context.Context, q fetchReq) TLSResult {
-	r := TLSResult{Host: q.Host, Face: q.Face.Name, Strategy: q.Strat.Name}
-	conn, ip, err := p.connect(ctx, q.IPs)
+func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
+	r = TLSResult{Host: q.Host, Face: q.Face.Name, Strategy: q.Strat.Name}
+	defer func() {
+		// what the run's time cut short is not the network's doing
+		if (r.Outcome != outOK || r.End != "eof" && r.End != "limit") && over(ctx) {
+			r.Outcome, r.Detail = outSkipped, outOfTime
+		}
+	}()
+	port, urlHost := p.port, q.Host
+	if q.Port != 0 {
+		port = q.Port
+		if port != 443 {
+			urlHost = net.JoinHostPort(q.Host, strconv.Itoa(port))
+		}
+	}
+	conn, ip, start, err := p.connect(ctx, q.IPs, port)
+	r.AtMs = start.Sub(p.t0).Milliseconds()
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
 		if r.Outcome == outSilence {
@@ -97,20 +195,31 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) TLSResult {
 		return r
 	}
 	defer conn.Close()
-	r.Addr = ip.String()
+	r.Addr, r.ConnectMs = ip.String(), time.Since(start).Milliseconds()
 
 	_ = conn.SetDeadline(time.Now().Add(p.handshake))
-	uc, err := q.Face.handshake(ctx, dpi.FirstWrite(conn, q.Strat), q.Host, p.roots)
+	first := dpi.FirstWrite(conn, q.Strat)
+	if q.Wait > 0 {
+		first = &waitFirst{Conn: conn, tcp: conn, s: q.Strat, wait: q.Wait}
+	}
+	uc, err := q.Face.handshake(ctx, first, q.Host, p.roots)
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
+		var ua x509.UnknownAuthorityError
+		if errors.As(err, &ua) && ua.Cert != nil {
+			r.Inspector = inspectorOf(ua.Cert.Issuer.String())
+		}
 		return r
 	}
 	st := uc.ConnectionState()
 	r.TLS, r.ALPN = tlsName(st.Version), st.NegotiatedProtocol
+	if len(st.PeerCertificates) > 0 {
+		r.Inspector = inspectorOf(st.PeerCertificates[0].Issuer.String())
+	}
 
 	_ = conn.SetDeadline(time.Now().Add(p.response))
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+q.Host+q.Path, nil)
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+urlHost+q.Path, nil)
+	req.Header.Set("User-Agent", cmp.Or(q.Agent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"))
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Encoding", "identity")
 	sent := time.Now()
@@ -142,6 +251,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) TLSResult {
 	end := got.Add(q.Total)
 	buf := make([]byte, 32<<10)
 	var n int64
+	last := got // of the last data
 	for n < q.Limit {
 		d := time.Now().Add(q.Idle)
 		if d.After(end) {
@@ -150,16 +260,23 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) TLSResult {
 		_ = conn.SetDeadline(d)
 		k, err := resp.Body.Read(buf[:min(int64(len(buf)), q.Limit-n)])
 		n += int64(k)
+		if k > 0 {
+			last = time.Now()
+		}
+		if q.Body != nil {
+			q.Body.Write(buf[:k])
+		}
 		if err == io.EOF {
 			r.End = "eof"
 			break
 		}
 		if err != nil {
 			r.End, _ = classify(err)
-			if r.End == outSilence {
-				r.End = "timeout"
-				if time.Now().Before(end.Add(-time.Millisecond)) {
-					r.End = "idle-timeout" // the Idle limit ran out before the Total one
+			// http2 hides the deadline error inside its own, so the clock is asked too
+			if r.End == outSilence || !time.Now().Before(d.Add(-time.Millisecond)) {
+				r.End = "idle-timeout"
+				if time.Since(last) < q.Idle/2 {
+					r.End = "timeout" // data was still coming when the time for the body ran out
 				}
 			}
 			break
@@ -167,6 +284,10 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) TLSResult {
 	}
 	if n >= q.Limit {
 		r.End = "limit"
+	}
+	// A filter may let the headers and some 16 KB through and then stop: that is not an open.
+	if !q.Partial && r.End != "eof" && r.End != "limit" && r.End != "timeout" {
+		r.Outcome = outStall
 	}
 	done := time.Now()
 	r.Bytes, r.ReadMs = n, done.Sub(got).Milliseconds()
@@ -186,52 +307,58 @@ func tlsName(v uint16) string {
 	return fmt.Sprintf("0x%04x", v)
 }
 
-// connect dials the first two addresses in turn.
-func (p *prober) connect(ctx context.Context, ips []netip.Addr) (*net.TCPConn, netip.Addr, error) {
+// connect dials the first two addresses in turn, each at its turn, and says when the dial that counts started.
+func (p *prober) connect(ctx context.Context, ips []netip.Addr, port int) (*net.TCPConn, netip.Addr, time.Time, error) {
 	last := error(net.UnknownNetworkError("no address"))
+	start := time.Now()
 	for _, ip := range ips[:min(2, len(ips))] {
-		c, err := (&net.Dialer{Timeout: p.dial}).DialContext(ctx, "tcp4", netip.AddrPortFrom(ip, uint16(p.port)).String())
+		if !p.turn(ctx, "tcp/"+ip.String()) {
+			return nil, netip.Addr{}, time.Now(), context.DeadlineExceeded
+		}
+		start = time.Now()
+		c, err := (&net.Dialer{Timeout: p.dial}).DialContext(ctx, "tcp4", netip.AddrPortFrom(ip, uint16(port)).String())
 		if err == nil {
-			return c.(*net.TCPConn), ip, nil
+			return c.(*net.TCPConn), ip, start, nil
 		}
 		last = err
 	}
-	return nil, netip.Addr{}, last
+	return nil, netip.Addr{}, start, last
 }
 
 // page fetches the front page of host for the matrix: a little of the body is enough.
 func (p *prober) page(ctx context.Context, host string, ips []netip.Addr, f face, s dpi.Strategy) TLSResult {
-	return p.fetch(ctx, fetchReq{Host: host, Path: "/", IPs: ips, Face: f, Strat: s, Limit: bodyLimit, Total: bodyTime, Idle: bodyTime})
+	return p.fetch(ctx, fetchReq{Host: host, Path: "/", IPs: ips, Face: f, Strat: s, Limit: bodyLimit, Total: bodyTime, Idle: p.quiet})
 }
 
-// hostMatrix runs the strategies of the ladder against one host, on each face. The plain strategy goes first, on
-// the browser-like face and twice, so one lost packet does not pass for a block. When it works both times, every
-// other strategy runs once on that face only: the question is then whether it breaks a working site. Otherwise
-// every strategy runs once on every face. A host that does not accept connections at all is not tried further:
-// no cut of the first packet changes what happens to the SYN.
+// hostMatrix runs the strategies against one host, as many as its tier asks for (see strategies.go). The plain
+// strategy goes first, on the browser-like face and twice, so one lost packet does not pass for a block. A host
+// that does not accept connections at all is not tried further: no cut of the first packet changes what happens to
+// the SYN.
 func (p *prober) hostMatrix(ctx context.Context, host string, ips []netip.Addr) []TLSResult {
+	t := p.tiers[host]
+	reported := 0
+	defer func() { p.emit("tls", p.planned(t)-reported, "") }() // the units of the connections that were not needed
 	var res []TLSResult
 	add := func(r TLSResult) {
 		res = append(res, r)
-		p.logf("  %-28s %-12s %-20s %s", host, r.Face, r.Strategy, short(r))
+		reported++
+		p.logf("tls", "%s, %s, способ %s: %s", host, r.Face, r.Strategy, short(r))
 	}
 	skipped := func(f face, s dpi.Strategy, why string) TLSResult {
 		return TLSResult{Host: host, Face: f.Name, Strategy: s.Name, Outcome: outSkipped, Detail: why}
 	}
-	first := faces[0]
+	first := p.faces[0]
 	if len(ips) == 0 {
-		for _, f := range faces {
-			for _, s := range p.ladder {
-				res = append(res, TLSResult{Host: host, Face: f.Name, Strategy: s.Name, Outcome: outNoAddr, Detail: noRealAddr})
-			}
+		for _, f := range p.faces {
+			res = append(res, TLSResult{Host: host, Face: f.Name, Strategy: p.ladder[0].Name, Outcome: outNoAddr, Detail: noRealAddr})
 		}
-		p.logf("  %-28s %s", host, noRealAddr)
+		p.emit("tls", 0, host+": "+noRealAddr)
 		return res
 	}
 
 	var seq []string
 	var plain TLSResult
-	for i := 0; i < 2 && ctx.Err() == nil; i++ {
+	for i := 0; i < 2 && !over(ctx); i++ {
 		a := p.page(ctx, host, ips, first, p.ladder[0])
 		seq = append(seq, a.Outcome)
 		if plain.Outcome != outOK {
@@ -239,28 +366,34 @@ func (p *prober) hostMatrix(ctx context.Context, host string, ips []netip.Addr) 
 		}
 	}
 	if len(seq) == 0 {
-		plain = skipped(first, p.ladder[0], "out of time")
+		plain = skipped(first, p.ladder[0], outOfTime)
 	}
 	plain.Attempts = seq
 	add(plain)
 	plainWorks := len(seq) == 2 && seq[0] == outOK && seq[1] == outOK
 	unreachable := len(seq) == 2 && connectFail(seq[0]) && connectFail(seq[1])
 
-	for i, s := range p.ladder {
-		for _, f := range faces {
-			if i == 0 && f.Name == first.Name {
-				continue // done above
+	list := p.shuffled(host, p.attempts(t, plainWorks))
+	for i, a := range list {
+		switch {
+		case unreachable:
+			add(skipped(a.f, a.s, "the address does not accept connections"))
+		case over(ctx):
+			add(skipped(a.f, a.s, outOfTime))
+		default:
+			add(p.page(ctx, host, ips, a.f, a.s))
+		}
+		// The ordinary connection again between the strategies: if it has changed, the filter remembers this computer,
+		// and the failures around it are not the strategies' own.
+		if !unreachable && again(i, len(list)) {
+			var r TLSResult
+			if over(ctx) {
+				r = skipped(first, p.ladder[0], outOfTime)
+			} else {
+				r = p.page(ctx, host, ips, first, p.ladder[0])
 			}
-			switch {
-			case plainWorks && f.Name != first.Name:
-				continue // nothing to learn from other faces of a host that opens as it is
-			case unreachable:
-				add(skipped(f, s, "the address does not accept connections"))
-			case ctx.Err() != nil:
-				add(skipped(f, s, "out of time"))
-			default:
-				add(p.page(ctx, host, ips, f, s))
-			}
+			r.Again = true
+			add(r)
 		}
 	}
 	return res
@@ -268,12 +401,15 @@ func (p *prober) hostMatrix(ctx context.Context, host string, ips []netip.Addr) 
 
 func connectFail(o string) bool { return o == outConnTimeout || o == outRefused }
 
-// short is the console form of a result.
+// short is the progress-line form of a result.
 func short(r TLSResult) string {
-	if r.Outcome == outOK {
-		return fmt.Sprintf("ok (%d ms, %d B)", r.TTFBMs, r.Bytes)
+	switch r.Outcome {
+	case outOK:
+		return fmt.Sprintf("открылось (%d мс)", r.TTFBMs)
+	case outStall:
+		return "открылось и оборвалось"
 	}
-	return r.Outcome
+	return "не открылось (" + outcomeCode[r.Outcome] + ")"
 }
 
 // best is the cheapest (strategy, face) of the ladder that worked for host.
@@ -307,7 +443,7 @@ func (p *prober) speed(ctx context.Context, t speedTarget, ips []netip.Addr, mat
 	if len(ips) == 0 {
 		return SpeedResult{t.Control, TLSResult{Host: t.Host, Strategy: s.Name, Face: f.Name, Outcome: outNoAddr}}
 	}
-	r := p.fetch(ctx, fetchReq{Host: t.Host, Path: t.Path, IPs: ips, Face: f, Strat: s, Limit: speedLimit, Total: speedTime, Idle: speedTime})
-	p.logf("  %-28s %-12s %-18s %s, %d kbit/s", t.Host, f.Name, s.Name, short(r), r.Kbps)
+	r := p.fetch(ctx, fetchReq{Host: t.Host, Path: t.Path, IPs: ips, Face: f, Strat: s, Limit: speedLimit, Total: speedTime, Idle: speedTime, Partial: true})
+	p.logf("speed", "Скорость %s: %s, %d кбит/с", t.Host, short(r), r.Kbps)
 	return SpeedResult{t.Control, r}
 }

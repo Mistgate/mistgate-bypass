@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Проверка сети · Mistgate</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="15" r="2.2"/><path d="M3 15h2.2a6.8 6.8 0 0 1 13.6 0H21"/></svg>
+  <span><b>Mistgate</b> · проверка сети</span>
+</header>
+
+<main>
+  <p class="note" id="already" hidden>Программа уже была запущена. Это её страница, второй раз запускать не нужно.</p>
+
+  <section id="s-start" hidden>
+    <h1>Проверим, как у вас открываются YouTube, Discord и другие сервисы</h1>
+    <p class="lede">Программа попробует открыть их разными способами и запишет, что получилось. Это займёт от 1 до 7 минут: чем больше закрыто, тем дольше. Она ничего не устанавливает, не меняет настройки компьютера и сама отчёт никуда не отправляет.</p>
+
+    <div class="card warn" id="found" hidden>
+      <h2>Сначала выключите VPN</h2>
+      <p id="found-text"></p>
+      <p class="quiet">С ними проверка покажет их работу, а не вашу сеть, и отчёт не пригодится. Когда выключите, это предупреждение исчезнет само. Если не исчезает, перезагрузите компьютер.</p>
+    </div>
+    <div class="card" id="clean">
+      <h2>Перед началом</h2>
+      <p>Выключите VPN и программы обхода блокировок, если они у вас есть: zapret, GoodbyeDPI и похожие. После проверки их можно включить обратно.</p>
+    </div>
+    <div class="card">
+      <h2>Что увидит провайдер</h2>
+      <p>Программа несколько сотен раз попробует открыть YouTube, Discord, Telegram и несколько десятков других адресов. Провайдер видит такие попытки. Трафика обычно до 20 МБ.</p>
+      <p class="quiet">На мобильном интернете оператор может после этого ненадолго ограничить связь. Может помочь режим полёта на телефоне: включите и выключите.</p>
+    </div>
+
+    <form id="form" class="card">
+      <h2>О вашем интернете</h2>
+      <p class="quiet">Можно не заполнять, но так отчёт полезнее.</p>
+      <label for="provider">Провайдер</label>
+      <input id="provider" maxlength="64" autocomplete="off" placeholder="Например, Ростелеком">
+      <label for="city">Город</label>
+      <input id="city" maxlength="64" autocomplete="off" placeholder="Например, Казань">
+      <fieldset>
+        <legend>Какой это интернет</legend>
+        <div class="seg">
+          <label><input type="radio" name="link" value="home"><span>Домашний</span></label>
+          <label><input type="radio" name="link" value="mobile"><span>Мобильный</span></label>
+        </div>
+        <p class="quiet hint">Если не выбрать, проверим бережно, как мобильный.</p>
+      </fieldset>
+      <fieldset>
+        <legend>Есть ли обход или VPN на роутере, AdGuard или антивирус, который проверяет сайты?</legend>
+        <div class="seg three">
+          <label><input type="radio" name="filter" value="no"><span>Нет</span></label>
+          <label><input type="radio" name="filter" value="yes"><span>Да</span></label>
+          <label><input type="radio" name="filter" value="unknown"><span>Не знаю</span></label>
+        </div>
+      </fieldset>
+      <button class="go" id="start">Начать проверку</button>
+      <button class="link" id="anyway" type="button" hidden>Начать, ничего не выключая</button>
+    </form>
+  </section>
+
+  <section id="s-running" hidden>
+    <h1>Идёт проверка</h1>
+    <p class="lede" id="stage">Готовимся</p>
+    <div class="card">
+      <div class="bar" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-labelledby="stage"><i></i></div>
+      <p class="times"><b id="left">Обычно это от 1 до 7 минут</b><span id="passed"></span></p>
+      <p class="mono" id="line" aria-hidden="true"></p>
+    </div>
+    <div class="card">
+      <h2>Не закрывайте эту страницу и окно программы</h2>
+      <p>Компьютером можно пользоваться. Крышку ноутбука не закрывайте и VPN не включайте. Видео и большие загрузки лучше пока не запускать: они мешают измерению.</p>
+    </div>
+  </section>
+
+  <section id="s-done" hidden>
+    <h1 id="done-title">Готово, отчёт сохранён</h1>
+    <p class="lede" id="where"></p>
+    <div class="card">
+      <div class="row">
+        <a class="go" id="save" href="api/report" download="Отчёт проверки сети.txt">Сохранить файл отчёта</a>
+        <button class="soft" id="copy" type="button">Скопировать текст</button>
+      </div>
+      <p class="quiet">Лучше отправлять файл: текст отчёта длинный и в сообщении разобьётся на части.</p>
+    </div>
+    <div class="card">
+      <h2>Что дальше</h2>
+      <ol>
+        <li>Нажмите «Сохранить файл отчёта». Обычно файл попадает в папку «Загрузки».</li>
+        <li>Отправьте этот файл тому, кто попросил вас о проверке. В Telegram: скрепка, затем «Файл».</li>
+        <li>Страницу можно закрыть. Программа закроется сама.</li>
+      </ol>
+      <p class="quiet">В отчёте нет вашего имени, названия компьютера и ваших адресов в сети. В нём есть время проверки, названия программ VPN и обхода из нашего списка и то, по чему можно понять примерный регион. Это обычный текст, его можно открыть и прочитать.</p>
+    </div>
+    <button class="link again" type="button">Проверить ещё раз</button>
+  </section>
+
+  <section id="s-unusable" hidden>
+    <h1>Проверка прошла, но результат не годится</h1>
+    <p class="lede" id="why"></p>
+    <div class="card warn">
+      <h2 id="fix-title">Исправьте и повторите</h2>
+      <p id="fix">Отчёт показывает работу VPN или программы обхода, а не вашу сеть. Выключите их и запустите проверку ещё раз.</p>
+      <div class="row">
+        <button class="go again" id="retry" type="button">Повторить проверку</button>
+        <a class="soft" id="asis" href="api/report" download="Отчёт проверки сети.txt">Сохранить отчёт как есть</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="s-error" hidden>
+    <h1>Проверка прервалась</h1>
+    <p class="lede">Что-то пошло не так, и отчёт не получился. Попробуйте ещё раз. Если не выйдет, напишите тому, кто прислал программу, и перешлите строку ниже.</p>
+    <p class="mono" id="error"></p>
+    <button class="go again" type="button">Попробовать ещё раз</button>
+  </section>
+
+  <section id="s-lost" hidden>
+    <h1>Программа закрыта</h1>
+    <p class="lede" id="gone">Страница больше не видит программу. Если проверка успела закончиться, файл <b>Отчёт проверки сети.txt</b> лежит в папке рядом с программой, а на Mac в домашней папке. Если его там нет, запустите программу ещё раз.</p>
+    <div class="card">
+      <p>Чтобы проверить заново, запустите программу ещё раз. Откроется новая страница, а эту можно закрыть.</p>
+    </div>
+  </section>
+</main>
+
+<footer>Эту страницу видно только на этом компьютере. Отчёт программа никуда не отправляет. <span id="ver"></span></footer>
+<script src="app.js"></script>
+</body>
+</html>

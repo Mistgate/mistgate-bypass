@@ -21,22 +21,30 @@ a remote server, and a probe that measures which of them work on a given network
   and says for each whether it opens as it is, opens with a strategy of the set, has a closed address, is closed
   with only a country's own sites allowed, or has nothing that helps; what it finds is kept in the memory as the
   ladder's first guess. Tested against `dpitest`.
-- `cmd/mgprobe/` — the probe: one Windows program, no installation and no administrator rights. It makes outgoing
-  connections only, changes nothing on the machine and writes `mgprobe-report.txt` beside itself. The report carries no
-  computer or user name, no local or public address of the user, no adapter or Wi-Fi names.
+- `cmd/mgprobe/` — the probe: one program for Windows, macOS and Linux, no installation and no administrator rights.
+  It makes outgoing connections only, changes no setting of the machine and writes `Отчёт проверки сети.txt` beside
+  itself (on macOS in the home folder; in the temporary folder when that place is read-only). The report carries no computer or user name, no local or public
+  address of the user, no adapter or Wi-Fi names. Started with a double click it serves one page on 127.0.0.1 (a random
+  port, a token in the address, nothing fetched from outside) and opens the browser on it: three questions, one
+  button, the progress, the report to save. `-console` asks and prints in the terminal instead, which is also what
+  happens when the page cannot be served; `-browser=false` serves the page and only prints its address. `web/` is the page,
+  `kit/` what the archives for people are made of: the instruction (`Инструкция.html` in an archive), the macOS
+  bundle's `Info.plist` and `pack.py`, which builds one archive per system and `SHA256SUMS`.
 
 ## Build and test
 
 ```
 go vet ./...
 go test ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o mgprobe.exe ./cmd/mgprobe
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" ./cmd/mgprobe   # GOOS=windows, darwin or linux
 ```
 
 ## Credits
 
 The decoy QUIC Initial in `cmd/mgprobe/fake/` and the ideas behind several strategies come from zapret2 by bol-van
 (MIT License, see `cmd/mgprobe/fake/LICENSE.zapret2.txt`).
+The decoy `quic_initial_steamcommunity_com.bin` comes from zapret-discord-youtube by Flowseal (MIT License, see
+`cmd/mgprobe/fake/LICENSE.flowseal.txt`).
 
 ## License
 

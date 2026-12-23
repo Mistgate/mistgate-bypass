@@ -1,4 +1,7 @@
 The decoy QUIC Initial in cmd/mgprobe/fake/ and the ideas behind several strategies come from zapret2 by bol-van,
 Copyright (c) 2016-2026 bol-van, MIT License: see cmd/mgprobe/fake/LICENSE.zapret2.txt.
 
+The decoy QUIC Initial cmd/mgprobe/fake/quic_initial_steamcommunity_com.bin comes from zapret-discord-youtube by Flowseal,
+Copyright (c) 2016-2026 bol-van, Copyright (c) 2024-2026 Flowseal, MIT License: see cmd/mgprobe/fake/LICENSE.flowseal.txt.
+
 The idea of sending a decoy ahead of the first packet comes from byedpi by hufrea, MIT License; no code of it is used.
