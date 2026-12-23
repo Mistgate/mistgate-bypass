@@ -33,10 +33,15 @@ func (e Environment) tunnel() bool {
 	return slices.ContainsFunc(e.Routes, func(t IfType) bool { return t.Type == 53 || t.Type == 131 })
 }
 
-// atWork are the running programs that spoil the run: a VPN client only when its tunnel carries the traffic, or when
-// the routes could not be read and nothing says it does not.
+// pastTunnel says that the traffic of the probe leaves past any VPN: the routes were read, and every interface in them is
+// of a known kind. One of an unknown kind may be a VPN's: on Linux it is told by its name, and that can be anything.
+func (e Environment) pastTunnel() bool {
+	return len(e.Routes) > 0 && !slices.ContainsFunc(e.Routes, func(t IfType) bool { return !t.Normal && t.Type != 23 })
+}
+
+// atWork are the running programs that spoil the run: a VPN client unless the traffic is known to go past its tunnel.
 func (e Environment) atWork() []string {
-	if e.tunnel() || len(e.Routes) == 0 {
+	if !e.pastTunnel() {
 		return append(slices.Clone(e.Tools), e.VPN...)
 	}
 	return e.Tools
@@ -59,7 +64,7 @@ func (e *Environment) judge() {
 		e.Notes = append(e.Notes, "системный DNS отвечает на часть имён служебными адресами ("+strings.Join(e.DNSStub, "; ")+
 			"): так делают прокси на компьютере, роутер или провайдер. Такие адреса для проверок не используются.")
 	}
-	if len(e.VPN) > 0 && !e.tunnel() && len(e.Routes) > 0 {
+	if len(e.VPN) > 0 && e.pastTunnel() {
 		e.Notes = append(e.Notes, "запущены программы VPN или прокси ("+strings.Join(e.VPN, ", ")+"), но проверка идёт не через их туннель.")
 	}
 	for _, r := range e.Routes {
@@ -100,13 +105,16 @@ func newIfType(t int) IfType {
 }
 
 // matchTools returns, sorted and without repeats, the entries of list that are among the running programs.
-// The comparison ignores case and a trailing .exe.
+// The comparison ignores case and a trailing .exe, and takes a name of 15 characters for the start of a longer one:
+// Linux cuts them there.
 func matchTools(running, list []string) []string {
 	var out []string
 	for _, n := range running {
 		n = strings.TrimSuffix(strings.ToLower(n), ".exe")
-		if slices.Contains(list, n) && !slices.Contains(out, n) {
-			out = append(out, n)
+		for _, t := range list {
+			if (t == n || len(n) == 15 && strings.HasPrefix(t, n)) && !slices.Contains(out, t) {
+				out = append(out, t)
+			}
 		}
 	}
 	slices.Sort(out)

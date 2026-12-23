@@ -159,6 +159,16 @@ func TestVoiceSummaryDeadAddress(t *testing.T) {
 	}
 }
 
+// That UDP does not get out is said only when nothing at all has answered: a server that answers behind a way has.
+func TestVoiceSummaryNoUDP(t *testing.T) {
+	for verdict, want := range map[string]bool{"closed": true, "shape": false} {
+		rep := &Report{Voice: VoiceUDP{STUN: []STUNResult{{Outcome: outSilence}}, Targets: []VoiceTarget{{Addr: "104.29.1.1", Port: 19294, Verdict: verdict}}}}
+		if text := strings.Join(voiceSummary(rep), "\n"); strings.Contains(text, "UDP наружу не проходит") != want {
+			t.Errorf("%s: %s", verdict, text)
+		}
+	}
+}
+
 func TestHoldResult(t *testing.T) {
 	if h := holdResult(VoiceTarget{}, "", []bool{true, false, false, false, false}); h.Answered != 1 || h.LostFrom != 2 {
 		t.Errorf("cut: %+v", h)

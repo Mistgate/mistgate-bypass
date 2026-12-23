@@ -152,7 +152,7 @@ func voiceSummary(rep *Report) []string {
 	if deadPorts > 0 {
 		line += fmt.Sprintf("; молчит порт на отвечающем адресе: %d (сервер может его не слушать)", deadPorts)
 	}
-	if asked > 0 && stun == 0 && n["open"] == 0 && tested > 0 {
+	if asked > 0 && stun == 0 && n["open"] == 0 && n["shape"] == 0 && tested > 0 {
 		line += ". UDP наружу не проходит вовсе, поэтому про Discord по этому выводов нет"
 	}
 	out = append(out, line+".")

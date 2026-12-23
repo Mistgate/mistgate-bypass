@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// A site that answers later than the budget, once, and then within it but after T. With a fallback (the VPN) the flow is given up
-// at the end of the budget and the name is left to T for a while: the caller goes elsewhere at once. With none
+// A site that answers later than the budget, once, and then within it but after T. With a fallback (the VPN) the flow
+// is given up at the end of the budget and the name is left to T for a while: the caller goes elsewhere at once. With none
 // (bypass without a VPN) that would break what opens without the ladder: the connection that is open is handed
 // over to the application, which waits for the server as long as it would without us, and a name found down is
 // waited for to the end of the budget.

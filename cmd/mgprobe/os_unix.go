@@ -130,7 +130,7 @@ func ifTypeOfName(name string) int {
 		return 71
 	case strings.HasPrefix(name, "en"), strings.HasPrefix(name, "eth"), strings.HasPrefix(name, "bridge"):
 		return 6
-	case strings.HasPrefix(name, "pdp_ip"), strings.HasPrefix(name, "rmnet"), strings.HasPrefix(name, "wwan"):
+	case strings.HasPrefix(name, "pdp_ip"), strings.HasPrefix(name, "rmnet"), strings.HasPrefix(name, "ww"):
 		return 243
 	case strings.HasPrefix(name, "lo"):
 		return 24

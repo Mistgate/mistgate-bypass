@@ -47,7 +47,7 @@ const (
 )
 
 // hostTiers: the full list goes to the names whose order the set decides (the site and video servers of YouTube,
-// its API, Discord's site and gateway). No host gets more connections than the 61 of the version before.
+// its API, Discord's site and gateway). No host gets more than 67 connections.
 var hostTiers = map[string]tier{
 	"www.youtube.com": tierFull, "redirector.googlevideo.com": tierFull, "youtubei.googleapis.com": tierFull,
 	"discord.com": tierFull, "gateway.discord.gg": tierFull,

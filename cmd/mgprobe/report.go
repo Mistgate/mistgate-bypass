@@ -383,6 +383,7 @@ type hostFacts struct {
 	direct   []string            // faces that open it with no strategy
 	ways     map[string][]string // strategy -> faces that open it
 	order    []string            // strategies of ways, ladder order
+	tried    map[string]bool     // strategies tried, the ordinary connection aside
 	outcomes map[string]int      // outcomes of everything tried, skipped rows aside
 	connFail int                 // attempts that never connected
 	noAddr   bool
@@ -392,7 +393,7 @@ type hostFacts struct {
 }
 
 func collect(rep *Report, host string) hostFacts {
-	f := hostFacts{ways: map[string][]string{}, outcomes: map[string]int{}}
+	f := hostFacts{ways: map[string][]string{}, tried: map[string]bool{}, outcomes: map[string]int{}}
 	names := ladderNames()
 	for _, r := range rep.TLS {
 		if r.Host != host {
@@ -411,6 +412,9 @@ func collect(rep *Report, host string) hostFacts {
 		}
 		if r.Again {
 			continue
+		}
+		if r.Strategy != "plain" && r.Outcome != outSkipped && r.Outcome != outNoAddr {
+			f.tried[r.Strategy] = true
 		}
 		switch r.Outcome {
 		case outNoAddr:
@@ -493,9 +497,10 @@ func (f hostFacts) verdict() string {
 	}
 	sort.Strings(oc)
 	if total > 0 && f.connFail == total {
-		return "не открывается ничем: адрес недоступен, соединения нет (" + strings.Join(oc, ", ") + ")"
+		return "не открывается: адрес недоступен, соединения нет (" + strings.Join(oc, ", ") + ")"
 	}
-	return "не открывается ничем: соединение есть, но дальше режут (" + strings.Join(oc, ", ") + ")"
+	// not every host gets every strategy: "by none" would say too much
+	return fmt.Sprintf("не открывается: соединение есть, но дальше режут (%s), проверено способов: %d", strings.Join(oc, ", "), len(f.tried))
 }
 
 // summarize says, per host and per service, how it opens, then the best strategies and the other measurements.
@@ -556,7 +561,7 @@ func summarize(rep *Report) []string {
 			head += fmt.Sprintf(", ещё %d открываются только с обходом", nWays)
 		}
 		if nNone > 0 {
-			head += fmt.Sprintf(", не открывается ничем %d", nNone)
+			head += fmt.Sprintf(", не открывается %d", nNone)
 		}
 		if nNoAddr > 0 {
 			head += fmt.Sprintf(", без настоящего адреса %d", nNoAddr)

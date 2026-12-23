@@ -326,7 +326,7 @@ func TestBigFile(t *testing.T) {
 			}
 		})
 	}
-	if isFreeze("limit", 20<<10) || isFreeze("idle-timeout", 4<<10) || isFreeze("reset", 100<<10) || !isFreeze("reset", 17<<10) || isFreeze("eof", 20<<10) {
+	if isFreeze("limit", 20<<10) || isFreeze("idle-timeout", 4<<10) || isFreeze("reset", 100<<10) || !isFreeze("reset", 17<<10) || isFreeze("eof", 20<<10) || isFreeze("timeout", 20<<10) {
 		t.Error("isFreeze")
 	}
 	if hs := bigHosts(); len(hs) < 8 {
@@ -623,9 +623,9 @@ func TestSummary(t *testing.T) {
 		"Контроль: без обхода открывается 3 из 3 хостов",
 		"YouTube: без обхода открывается 0 из 4 хостов, ещё 4 открываются только с обходом",
 		"www.youtube.com: открывается способами: split1 [все лица]",
-		"discord.com: не открывается ничем: адрес недоступен, соединения нет",
-		"t.me: не открывается ничем: соединение есть, но дальше режут",
-		"Discord: без обхода открывается 3 из 4 хостов, не открывается ничем 1",
+		"discord.com: не открывается: адрес недоступен, соединения нет",
+		"t.me: не открывается: соединение есть, но дальше режут (", fmt.Sprintf("), проверено способов: %d\n", len(dpi.Ladder())-1),
+		"Discord: без обхода открывается 3 из 4 хостов, не открывается 1",
 		"Лучшие способы",
 		"oob (ya.ru)",
 		"DoH закрыт по адресам (1.1.1.1, 8.8.8.8), но доступен по именам",

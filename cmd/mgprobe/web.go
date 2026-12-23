@@ -306,9 +306,14 @@ func (pg *page) run(in Input) {
 }
 
 // lockFile holds the address of the page while the program runs, so that a second start shows the same page instead
-// of measuring twice at once.
+// of measuring twice at once. It lies in a folder of the person's own: in a common one another user could put a file of
+// that name first. No folder, no lock.
 func lockFile() string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("mgprobe-%d.lock", os.Getuid()))
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "mgprobe.lock")
 }
 
 // alreadyRunning returns the address of the page of a program that is running, or nothing.
@@ -318,7 +323,7 @@ func alreadyRunning(lock string) string {
 	if err != nil {
 		return ""
 	}
-	// The file may lie in a folder that others write to, and the browser is opened on what it says.
+	// The browser is opened on what the file says.
 	if p, err := url.Parse(u); err != nil || p.Scheme != "http" || p.User != nil || p.Hostname() != "127.0.0.1" {
 		return ""
 	}
@@ -361,6 +366,7 @@ func servePage(open bool) error {
 	srv := &http.Server{Handler: pg, ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
 	defer srv.Close()
+	_ = os.MkdirAll(filepath.Dir(lock), 0o700) // a new user on Linux may have no such folder yet
 	if os.WriteFile(lock, []byte(pg.url()), 0o600) == nil {
 		defer os.Remove(lock)
 	}

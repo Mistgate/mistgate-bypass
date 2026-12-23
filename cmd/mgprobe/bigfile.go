@@ -37,10 +37,10 @@ func bigHosts() (hosts []string) {
 	return
 }
 
-// isFreeze says a transfer stopped for good inside the window where the stall shows. A finished download, or one
-// that was cut by the size limit, is not a stall.
+// isFreeze says a transfer stopped for good inside the window where the stall shows. A finished download, one
+// that was cut by the size limit, or one that was still coming when its time ran out, is not a stall.
 func isFreeze(end string, n int64) bool {
-	return end != "limit" && end != "eof" && n >= freezeFrom && n <= freezeTo
+	return end != "limit" && end != "eof" && end != "timeout" && n >= freezeFrom && n <= freezeTo
 }
 
 // bigFile downloads one provider's file on both TLS versions. TLS 1.3 uses the small browser-like face, TLS 1.2

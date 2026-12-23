@@ -47,7 +47,7 @@ func TestStall(t *testing.T) {
 	if r := p.fetch(context.Background(), q); r.Outcome != outOK {
 		t.Errorf("the speed and hosting checks judge a break themselves: %+v", r)
 	}
-	q.Path, q.Partial, q.Total = "/slow", false, 1500*time.Millisecond
+	q.Path, q.Partial, q.Total, q.Idle = "/slow", false, 1500*time.Millisecond, 2*time.Second
 	if r := p.fetch(context.Background(), q); r.Outcome != outOK || r.End != "timeout" {
 		t.Errorf("a slow line is not a stall: %+v", r)
 	}
@@ -113,14 +113,17 @@ func TestPace(t *testing.T) {
 	port, times := resetServer(t)
 	p := testProber(port, nil)
 	p.handshake, p.gap = 3*time.Second, 200*time.Millisecond
+	start := time.Now()
 	res := p.hostMatrix(context.Background(), testHost, loopback)
 	at := times()
 	if len(at) != p.planned(tierLead) || len(at) != 18 {
 		t.Fatalf("%d connections, planned %d", len(at), p.planned(tierLead))
 	}
-	for i := 1; i < len(at); i++ {
-		if d := at[i].Sub(at[i-1]); d < 150*time.Millisecond { // some slack for the accept
-			t.Errorf("attempts %d and %d are %v apart", i-1, i, d)
+	// Counted from the start and not from the attempt before, which may be seen late: a slow machine is only later still.
+	// The server ends an attempt after 100 ms, so without the pause the second one would come too early.
+	for i, a := range at {
+		if d := a.Sub(start); d < time.Duration(i)*p.gap {
+			t.Errorf("attempt %d came %v after the start", i, d)
 		}
 	}
 	if d := p.dialled(); d.TCP != 18 || d.Busiest != 18 || d.GapMs != 200 {
@@ -341,6 +344,13 @@ func TestEnvironmentJudge(t *testing.T) {
 	if !unknown.Distorted {
 		t.Error("a VPN program with unknown routes was waved through")
 	}
+	for _, ty := range []int{1, 99} { // an interface of a kind the probe does not know may be the VPN's own
+		odd := Environment{VPN: []string{"warp-svc"}, Routes: []IfType{newIfType(ty)}}
+		odd.judge()
+		if !odd.Distorted || strings.Contains(strings.Join(odd.Notes, "\n"), "warp-svc") {
+			t.Errorf("a VPN program with a route of type %d: %+v", ty, odd)
+		}
+	}
 	on := clean
 	on.addRoutes([]int{23, 53})
 	on.judge()
@@ -354,6 +364,9 @@ func TestEnvironmentJudge(t *testing.T) {
 	}
 	if got := matchTools([]string{"Adguard.exe", "AdguardSvc.exe", "openvpn.exe"}, bypassTools); strings.Join(got, ",") != "adguard,adguardsvc,openvpn" {
 		t.Errorf("%v", got)
+	}
+	if got := matchTools([]string{"mistgate-client", "clash-verge-ser", "clash-verge"}, vpnTools); strings.Join(got, ",") != "clash-verge,clash-verge-service,mistgate-clientd" {
+		t.Errorf("names cut by Linux: %v", got)
 	}
 }
 
@@ -518,7 +531,7 @@ func TestNothingTried(t *testing.T) {
 	text := strings.Join(summarize(rep), "\n")
 	for _, want := range []string{
 		"Контроль: не проверено.", "ya.ru: не проверено", "t.me: не проверено",
-		"Discord: без обхода открывается 0 из 1 хостов, не открывается ничем 1; не проверено 3.",
+		"Discord: без обхода открывается 0 из 1 хостов, не открывается 1; не проверено 3.",
 		"(latency.discord.media): не проверено.", "Контроль UDP (STUN Google и Cloudflare): не проверено.",
 		"Discord, голос по UDP: не проверено.", "не проводилось, проверка прервана.",
 		"Зарубежные датацентры: не проверено.", "QUIC www.youtube.com: не проверено.",
