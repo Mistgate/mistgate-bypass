@@ -229,8 +229,12 @@ type Filter struct {
 	flights map[string]*announced // by the client's address
 	conns   map[net.Conn]struct{}
 	errs    []string
+	refused map[string]int // errors of Accept, and how often each came
 	wg      sync.WaitGroup
 }
+
+// acceptPause keeps a listener that fails every time from taking a whole processor.
+const acceptPause = 10 * time.Millisecond
 
 // New starts a filter in front of the server at upstream. It stops with the test.
 func New(t testing.TB, upstream string, pred Predicate, act Action) *Filter {
@@ -239,8 +243,12 @@ func New(t testing.TB, upstream string, pred Predicate, act Action) *Filter {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return start(t, ln, upstream, pred, act)
+}
+
+func start(t testing.TB, ln net.Listener, upstream string, pred Predicate, act Action) *Filter {
 	f := &Filter{ln: ln, upstream: upstream, pred: pred, act: act, stop: make(chan struct{}),
-		flights: map[string]*announced{}, conns: map[net.Conn]struct{}{}}
+		flights: map[string]*announced{}, conns: map[net.Conn]struct{}{}, refused: map[string]int{}}
 	f.wg.Add(1)
 	go f.accept()
 	t.Cleanup(func() {
@@ -252,6 +260,9 @@ func New(t testing.TB, upstream string, pred Predicate, act Action) *Filter {
 		}
 		f.mu.Unlock()
 		f.wg.Wait()
+		for e, n := range f.refused { // not a failure in itself: whoever lost the connection says so
+			t.Logf("dpitest: accept, %d times: %s", n, e)
+		}
 		for _, e := range f.errs {
 			t.Error(e)
 		}
@@ -308,12 +319,25 @@ func (f *Filter) fail(format string, a ...any) {
 	f.mu.Unlock()
 }
 
+// accept takes connections until the listener is closed. Any other error is about one connection, which the system has
+// lost on the way: Windows does that now and then. The ones after it must not be left waiting for an answer.
 func (f *Filter) accept() {
 	defer f.wg.Done()
 	for {
 		c, err := f.ln.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
+		}
+		if err != nil {
+			f.mu.Lock()
+			f.refused[err.Error()]++
+			f.mu.Unlock()
+			select {
+			case <-time.After(acceptPause):
+			case <-f.stop:
+				return
+			}
+			continue
 		}
 		f.mu.Lock()
 		f.conns[c] = struct{}{}
