@@ -17,7 +17,8 @@ type BigResult struct {
 	Outcome  string `json:"outcome"`
 	Detail   string `json:"detail,omitempty"`
 	Bytes    int64  `json:"bytes"`
-	End      string `json:"end,omitempty"` // limit, eof, idle-timeout, timeout, reset, closed or other
+	Wire     int64  `json:"wire_bytes,omitempty"` // what the connection has brought in all, the handshake among it
+	End      string `json:"end,omitempty"`        // limit, eof, idle-timeout, timeout, reset, closed or other
 	Ms       int64  `json:"ms,omitempty"`
 	AtMs     int64  `json:"at_ms"` // from the start of the run
 	Freeze   bool   `json:"freeze_16k,omitempty"`
@@ -35,6 +36,14 @@ func bigHosts() (hosts []string) {
 		}
 	}
 	return
+}
+
+// came is how much of a frozen download arrived. The filter counts what the connection carries, not the body.
+func (r BigResult) came() int64 {
+	if r.Freeze {
+		return max(r.Wire, r.Bytes)
+	}
+	return r.Bytes
 }
 
 // isFreeze says a transfer stopped for good inside the window where the stall shows. A finished download, one
@@ -65,16 +74,19 @@ func (p *prober) bigFile(ctx context.Context, b bigFile, addrs map[string][]neti
 				// Hetzner's file servers close the connection on a request that says it is Chrome and give the file to
 				// curl. The name is inside TLS, so no filter on the way sees it.
 				Agent: "curl/8.5.0"})
-			r.Outcome, r.Detail, r.Bytes, r.End, r.Ms, r.AtMs = t.Outcome, t.Detail, t.Bytes, t.End, t.ReadMs, t.AtMs
+			r.Outcome, r.Detail, r.Bytes, r.End, r.Ms, r.AtMs, r.Wire = t.Outcome, t.Detail, t.Bytes, t.End, t.ReadMs, t.AtMs, t.Wire
 			if t.Outcome == outOK && t.Status != 200 {
 				r.Outcome, r.Detail = outOther, "http status "+strconv.Itoa(t.Status) // a missing file is not a test result
 			}
+			if t.Hidden && isFreeze("idle-timeout", t.Wire) { // a stop inside the first TLS record
+				r.Outcome, r.Detail, r.End = outOK, "", "idle-timeout"
+			}
 			if r.Outcome == outOK {
-				r.Freeze = isFreeze(r.End, r.Bytes)
+				r.Freeze = isFreeze(r.End, r.Wire)
 				break
 			}
 		}
-		p.logf("big", "%s, TLS %s: %s, %d КБ", b.Name, f.tls, outcomeCode[r.Outcome], r.Bytes>>10)
+		p.logf("big", "%s, TLS %s: %s, %d КБ", b.Name, f.tls, outcomeCode[r.Outcome], r.came()>>10)
 		out = append(out, r)
 	}
 	return out

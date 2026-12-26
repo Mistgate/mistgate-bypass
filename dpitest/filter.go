@@ -220,6 +220,9 @@ type Filter struct {
 	accepted atomic.Int64 // connections the filter has taken
 	active   atomic.Int64 // of those, the ones it still serves
 	delay    atomic.Int64 // nanoseconds the server's first reply is held back
+	after    atomic.Int64 // bytes of the server that pass before the action; 0: the action comes at once
+	chunk    atomic.Int64 // bytes of the server passed on at a time; 0: as they come
+	pause    atomic.Int64 // nanoseconds between two chunks
 	stop     chan struct{}
 
 	mu      sync.Mutex
@@ -278,6 +281,17 @@ func (f *Filter) Active() int { return int(f.active.Load()) }
 // are let through, from the next one on.
 func (f *Filter) SetDelay(d time.Duration) { f.delay.Store(int64(d)) }
 
+// SetAfter makes the filter let the connections its predicate matches begin: n bytes of the server's answer, the
+// handshake among them, reach the client, and only then comes the action. A path that carries the start of a large
+// answer and drops the rest. It applies from the next connection on; 0 is a filter that acts on the first flight.
+func (f *Filter) SetAfter(n int) { f.after.Store(int64(n)) }
+
+// SetPace passes the server's answer on n bytes at a time with a pause after each, as a slow line does.
+func (f *Filter) SetPace(n int, pause time.Duration) {
+	f.pause.Store(int64(pause))
+	f.chunk.Store(int64(n))
+}
+
 // Announce tells the filter how the client that has just connected from local is about to send its first flight,
 // for a client that sends it with dpi.Execute instead of through Try. It must be called before the first byte is
 // written; the filter then reads and checks the bytes as it does for Try.
@@ -322,7 +336,8 @@ func (f *Filter) handle(c net.Conn) {
 	if err != nil {
 		return // the client went away before it said anything
 	}
-	if !f.pred(flight) {
+	hit, after := f.pred(flight), f.after.Load()
+	if !hit || after > 0 {
 		up, err := net.Dial("tcp", f.upstream)
 		if err != nil {
 			f.fail("upstream: %v", err)
@@ -333,7 +348,8 @@ func (f *Filter) handle(c net.Conn) {
 		if _, err := up.Write(flight.server(OutOfBand)); err != nil {
 			return
 		}
-		go func() { io.Copy(up, c); up.Close() }()
+		gone := make(chan struct{})
+		go func() { io.Copy(up, c); up.Close(); close(gone) }()
 		if d := time.Duration(f.delay.Load()); d > 0 {
 			select {
 			case <-time.After(d):
@@ -341,7 +357,18 @@ func (f *Filter) handle(c net.Conn) {
 				return
 			}
 		}
-		io.Copy(c, up)
+		var from io.Reader = up
+		if hit {
+			from = io.LimitReader(up, after)
+		}
+		n, err := f.pass(c, from)
+		switch {
+		case !hit || err != nil || n < after: // the whole answer went through, or one side left
+		case f.act == Reset:
+			c.(*net.TCPConn).SetLinger(0)
+		default: // held open, and nothing more is passed on
+			<-gone
+		}
 		return
 	}
 	if e != nil {
@@ -352,6 +379,28 @@ func (f *Filter) handle(c net.Conn) {
 		return
 	}
 	io.Copy(io.Discard, c)
+}
+
+// pass copies the server's answer to the client at the pace of SetPace.
+func (f *Filter) pass(c io.Writer, from io.Reader) (n int64, err error) {
+	chunk := f.chunk.Load()
+	if chunk <= 0 {
+		return io.Copy(c, from)
+	}
+	for {
+		k, err := io.CopyN(c, from, chunk)
+		if n += k; err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return n, err
+		}
+		select {
+		case <-time.After(time.Duration(f.pause.Load())):
+		case <-f.stop:
+			return n, net.ErrClosed
+		}
+	}
 }
 
 // readFlight reads the client's first flight. With an announcement it reads as many bytes as the plan sends,

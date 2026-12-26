@@ -186,7 +186,7 @@ async function copy() {
 
 $('already').hidden = location.hash !== '#already' && demo !== 'already';
 if (demo) {
-  if (demos[demo]) render(Object.assign({ version: '8', limit_s: 405 }, demos[demo]));
+  if (demos[demo]) render(Object.assign({ version: '9', limit_s: 405 }, demos[demo]));
   else show('lost');
 } else {
   $('form').addEventListener('submit', (e) => { e.preventDefault(); start(false); });

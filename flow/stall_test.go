@@ -1,0 +1,204 @@
+package flow
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/mistgate/mistgate-bypass/dpitest"
+)
+
+// A path that carries the start of a large answer and drops the rest: dpitest passes the first bytes of the server on
+// (the handshake among them) and then falls silent. The page is 256 KiB.
+
+const stallName = "stall.example.com"
+
+var stallSite = Target{Site: stallName}
+
+// newStall makes the stand: the connections pred matches are cut after n bytes, and lines are the pages asked whether
+// the line carries a large answer.
+func newStall(t *testing.T, pred dpitest.Predicate, act dpitest.Action, n int, h2 bool, lines ...string) (*chk, Probe) {
+	t.Helper()
+	e := newChk(t, pred, act, []int{3, 4, 2, 5}, h2)
+	e.page = 256 << 10
+	e.flt.SetAfter(n)
+	was := lineChecks
+	lineChecks = lines
+	t.Cleanup(func() { lineChecks = was })
+	p := e.probe()
+	p.quiet, p.body = 400*time.Millisecond, 800*time.Millisecond
+	return e, p
+}
+
+// The freeze is told from an open page wherever it sets in, it is not a win, and what real connections have taught
+// about the site stays as it was.
+func TestCheckStalls(t *testing.T) {
+	for _, kib := range []int{5, 16, 25, 34} { // 5: inside the first TLS record, before the headers can be read
+		for _, h2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d KiB h2=%v", kib, h2), func(t *testing.T) {
+				e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, kib<<10, h2, "https://example.com/")
+				e.mem.record(e.mem.cur, verdict{t: target{name: stallName, own: true}, winner: 6})
+				e.clk.Advance(freshFor + time.Hour)
+				got := e.f.Check(ctx, []Target{stallSite}, p)
+				if len(got) != 1 || got[0].Outcome != OutStalls || got[0].Strategy != 0 {
+					t.Fatalf("found %+v", got)
+				}
+				if s, _, ok := e.mem.Site(stallName); !ok || s != 6 {
+					t.Errorf("memory now says %d %v, want 6", s, ok)
+				}
+			})
+		}
+	}
+}
+
+// A strategy that brings the whole page past the freeze is a win like any other, and one that freezes too is not.
+func TestCheckFindsAWayPastAStall(t *testing.T) {
+	e, p := newStall(t, dpitest.NameInOneRecord(dpitest.OutOfBand, stallName), dpitest.Silence, 16<<10, false, "https://example.com/")
+	got := e.f.Check(ctx, []Target{stallSite}, p)
+	if len(got) != 1 || got[0].Outcome != OutBypass || got[0].Strategy != 2 {
+		t.Fatalf("found %+v", got)
+	}
+	if s, _, ok := e.mem.Site(stallName); !ok || s != 2 {
+		t.Errorf("memory says %d %v, want 2", s, ok)
+	}
+}
+
+// When nothing is known to bring a large answer on this line, a freeze says nothing about the target.
+func TestCheckStallNeedsAControl(t *testing.T) {
+	t.Run("the control freezes too", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress("example.com"), dpitest.Silence, 16<<10, false, "https://example.com/")
+		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 0 {
+			t.Errorf("found %+v", got)
+		}
+	})
+	t.Run("the control is short", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 5<<10, false, "https://example.com/")
+		e.page = 16 << 10
+		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 0 {
+			t.Errorf("found %+v", got)
+		}
+	})
+	t.Run("the second control answers", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false, "https://"+stallName+"/", "https://example.com/")
+		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 1 || got[0].Outcome != OutStalls {
+			t.Errorf("found %+v", got)
+		}
+	})
+	t.Run("another target has come whole", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false)
+		for _, ts := range [][]Target{{{Site: "example.com"}, stallSite}, {stallSite, stallSite, {Site: "example.com"}}} { // in any order
+			var outs []string
+			for _, f := range e.f.Check(ctx, ts, p) {
+				outs = append(outs, f.Outcome)
+			}
+			if len(outs) != len(ts) || slices.Index(outs, OutSelf) != slices.Index(ts, Target{Site: "example.com"}) || slices.Contains(outs, OutExhausted) {
+				t.Errorf("%v: found %v", ts, outs)
+			}
+		}
+	})
+	t.Run("no strategy is tried without one", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress("example.com"), dpitest.Silence, 16<<10, false, "https://example.com/")
+		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 0 || e.flt.Accepted() != 3 { // twice as it is, and the control
+			t.Errorf("found %+v, %d connections", got, e.flt.Accepted())
+		}
+	})
+}
+
+// Targets that freeze are the last to be worked on: a Budget too short for them still gives the others.
+func TestCheckStallsDoNotHoldUpTheOthers(t *testing.T) {
+	e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false)
+	p.Budget = 2500 * time.Millisecond
+	got := e.f.Check(ctx, []Target{stallSite, stallSite, stallSite, stallSite, {Site: "example.com"}}, p)
+	if len(got) == 5 || !slices.ContainsFunc(got, func(f Found) bool { return f.Site == "example.com" && f.Outcome == OutSelf }) {
+		t.Errorf("found %+v", got)
+	}
+}
+
+// A connection that is broken in the middle of the page is not a freeze, and not an open page either.
+func TestCheckResetIsNotAStall(t *testing.T) {
+	e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Reset, 16<<10, false, "https://example.com/")
+	got := e.f.Check(ctx, []Target{stallSite}, p)
+	if len(got) != 1 || got[0].Outcome != OutExhausted {
+		t.Errorf("found %+v", got)
+	}
+}
+
+// A slow site is open: its bytes keep coming, though one TLS record of 16 KiB takes longer than the silence that
+// means a freeze, and the page is not over when the time for it is.
+func TestCheckSlowSiteIsAlive(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("h2=%v", h2), func(t *testing.T) {
+			e, p := newStall(t, dpitest.Never, dpitest.Silence, 0, h2)
+			e.flt.SetPace(1<<10, 60*time.Millisecond)
+			got := e.f.Check(ctx, []Target{stallSite}, p)
+			if len(got) != 1 || got[0].Outcome != OutSelf {
+				t.Errorf("found %+v", got)
+			}
+		})
+	}
+}
+
+// Headers are the start of an answer however short they are; the tickets and settings a server sends by itself are not.
+func TestCheckWhereAnAnswerBegins(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		headers bool          // they come at once
+		body    time.Duration // when the rest comes
+		want    string
+	}{
+		{"headers and then silence", true, 10 * time.Second, OutStalls},
+		{"silence", false, 10 * time.Second, OutExhausted},
+		{"a body later than Try", true, 1500 * time.Millisecond, OutSelf},
+	} {
+		for _, h2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s h2=%v", c.name, h2), func(t *testing.T) {
+				e, p := newStall(t, dpitest.Never, dpitest.Silence, 0, h2, "https://example.com/")
+				p.Try = time.Second
+				if c.want == OutSelf {
+					p.quiet = 3 * time.Second
+				}
+				e.onReq = func(w http.ResponseWriter, r *http.Request) {
+					if r.Host != stallName {
+						return
+					}
+					if c.headers {
+						w.WriteHeader(200)
+						w.(http.Flusher).Flush()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(c.body):
+					}
+				}
+				got := e.f.Check(ctx, []Target{stallSite}, p)
+				if len(got) != 1 || got[0].Outcome != c.want {
+					t.Errorf("found %+v, want %s", got, c.want)
+				}
+			})
+		}
+	}
+}
+
+// A server that ends the connection without an answer has not opened the page.
+func TestCheckHangUpIsNotAShortPage(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		e, p := newStall(t, dpitest.Never, dpitest.Silence, 0, h2)
+		e.page = -1
+		got := e.f.Check(ctx, []Target{stallSite}, p)
+		if len(got) != 1 || got[0].Outcome != OutExhausted {
+			t.Errorf("h2=%v: found %+v", h2, got)
+		}
+	}
+}
+
+// A short page that has come whole is open; whether the path freezes on a large one cannot be told from it.
+func TestCheckShortPageIsOpen(t *testing.T) {
+	e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false)
+	e.page = 1600
+	got := e.f.Check(ctx, []Target{stallSite}, p)
+	if len(got) != 1 || got[0].Outcome != OutSelf {
+		t.Errorf("found %+v", got)
+	}
+}

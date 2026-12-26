@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mistgate/mistgate-bypass/dpi"
@@ -28,6 +29,7 @@ const (
 	OutAddressClosed = "address_closed" // no connection could be made, at both attempts
 	OutAllowlist     = "allowlist"      // every target closed, the country's control opens, the foreign ones do not
 	OutExhausted     = "exhausted"      // connected, and nothing of the quick list was answered
+	OutStalls        = "stalls"         // the page begins and freezes, at both attempts, and nothing of the quick list helps
 	OutNoAddress     = "no_address"     // the name did not resolve
 )
 
@@ -48,6 +50,8 @@ type Probe struct {
 	Port     int                                                                // 0: 443 (tests)
 	Try      time.Duration                                                      // 0: 4 s for one fetch (dial, handshake, answer)
 	Budget   time.Duration                                                      // 0: 90 s for the whole check; targets not done by then are left out
+
+	quiet, body time.Duration // 0: bodyQuiet and bodyTime (tests)
 }
 
 const (
@@ -56,6 +60,16 @@ const (
 	checkBatch   = 3 // strategies tried at once
 	checkSure    = 2 // confirmations of the strategy that opened it first
 )
+
+// lineChecks are pages that say whether the line carries a large answer at all, asked in turn before a target is said
+// to stall. The controls of the set do not do for that: some of them answer with a redirect or a page of 4 KB. Each of
+// these is a public reference page with no login, well over bodyProbe (sizes of 2026-12-26), and the three stand at
+// different hosts, so that a network that closes one of them, or stalls everything at one host, leaves the others.
+var lineChecks = []string{
+	"https://www.wikipedia.org/",                           // 119 KB, Wikimedia's own network
+	"https://publicsuffix.org/list/public_suffix_list.dat", // 347 KB, Google Cloud
+	"https://curl.se/changes.html",                         // over 390 KB, Fastly
+}
 
 // Check runs the quick tier (plan 4.4) for targets on the network memory is on now, and returns what it found, in
 // the order of targets; a target it did not finish (ctx, Budget) is left out, and so is one the set does not know,
@@ -67,7 +81,15 @@ const (
 // too short gives results for the first and none half done; the connections of all together are at most four. A target
 // goes through: the name resolves (else OutNoAddress); the ordinary connection twice at once (both open: OutSelf, both
 // cannot connect: OutAddressClosed); the strategies of the set for the part, three at a time, where the lowest one that
-// opened it is tried twice more (OutBypass if both open, else the next three); the end of the list is OutExhausted.
+// opened it is tried twice more (OutBypass if both open, else the next three); the end of the list is OutExhausted,
+// or OutStalls when both ordinary connections began to bring the page and froze.
+//
+// A page is open when 64 KiB of it have come, or the whole of a shorter one. OutStalls is only said on a line that is
+// known to carry a large answer: another target that opens as it is, or one of a few well-known pages
+// (lineChecks, asked as they are), has brought its 64 KiB. Without that the target is left out. Targets that freeze are
+// worked on after all the others, so that a Budget they use up
+// leaves out only them. A target whose page is short opens on a path that stalls: nothing here can tell.
+//
 // When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the
 // world, they are fetched: if the country's opens and no other connects, the network allows only what is listed and
 // every target is OutAllowlist.
@@ -94,12 +116,18 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	ctx, cancel := context.WithTimeout(ctx, p.Budget)
 	defer cancel()
 	c := &checker{ctx: ctx, p: p, set: set, country: country, fetcher: fetcher{
-		f: f, dial: p.Dial, roots: p.Roots, port: 443, try: p.Try, sem: make(chan struct{}, checkConns)}}
+		f: f, dial: p.Dial, roots: p.Roots, port: 443, try: p.Try, quiet: p.quiet, body: p.body, sem: make(chan struct{}, checkConns)}}
 	if p.Port > 0 {
 		c.port = uint16(p.Port)
 	}
 	if c.try <= 0 {
 		c.try = 4 * time.Second
+	}
+	if c.quiet <= 0 {
+		c.quiet = bodyQuiet
+	}
+	if c.body <= 0 {
+		c.body = bodyTime
 	}
 
 	var pmu sync.Mutex
@@ -112,40 +140,59 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	}
 	res := make([]Found, len(targets))
 	done := make([]bool, len(targets))
-	var wg sync.WaitGroup
-	todo := make(chan job)
-	for range checkWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range todo {
-				fd, ok := c.run(j)
-				if !ok {
-					continue
-				}
-				res[j.i], done[j.i] = fd, true
-				switch fd.Outcome {
-				case OutAddressClosed:
-					continue // reported below
-				case OutSelf, OutBypass:
-					if ctx.Err() == nil {
-						f.mem.learn(nm, j.mt, fd.Strategy, since)
+	work := func(n int, do func(i int) (Found, bool)) { // n jobs, checkWorkers at a time, in order
+		var wg sync.WaitGroup
+		todo := make(chan int)
+		for range checkWorkers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range todo {
+					fd, ok := do(i)
+					if !ok {
+						continue
 					}
+					j := jobs[i]
+					res[j.i], done[j.i] = fd, true
+					switch fd.Outcome {
+					case OutAddressClosed:
+						continue // reported below
+					case OutSelf, OutBypass:
+						if ctx.Err() == nil {
+							f.mem.learn(nm, j.mt, fd.Strategy, since)
+						}
+					}
+					report(fd)
 				}
-				report(fd)
-			}
-		}()
-	}
-feed:
-	for _, j := range jobs {
-		select {
-		case todo <- j:
-		case <-ctx.Done():
-			break feed
+			}()
 		}
+	feed:
+		for i := range n {
+			select {
+			case todo <- i:
+			case <-ctx.Done():
+				break feed
+			}
+		}
+		close(todo)
+		wg.Wait()
 	}
-	close(todo)
-	wg.Wait()
+	// A frozen page takes the longest to work on, some 6 s for each strategy, and what it means depends on the others:
+	// such targets wait until all the rest are done.
+	froze := make([][]netip.Addr, len(jobs))
+	work(len(jobs), func(i int) (Found, bool) {
+		fd, ok, addrs := c.run(jobs[i])
+		froze[i] = addrs
+		return fd, ok
+	})
+	if slices.ContainsFunc(froze, func(a []netip.Addr) bool { return a != nil }) && c.lineCarries() {
+		work(len(jobs), func(i int) (Found, bool) {
+			if froze[i] == nil {
+				return Found{}, false
+			}
+			return c.climb(jobs[i], froze[i], OutStalls)
+		})
+	}
 
 	closed := 0
 	for _, j := range jobs {
@@ -229,6 +276,25 @@ type checker struct {
 	p       Probe
 	set     *sets.Set
 	country string
+
+	carries atomic.Bool // an ordinary connection of this check has brought bodyProbe bytes
+}
+
+// lineCarries says whether the line is known to carry a large answer, and asks lineChecks if it is not.
+func (c *checker) lineCarries() bool {
+	for _, s := range lineChecks {
+		if c.carries.Load() || c.ctx.Err() != nil {
+			break
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		if addrs := c.resolve(u.Hostname()); len(addrs) > 0 && c.fetch(c.ctx, u.Hostname(), u.RequestURI(), addrs, plain()).full {
+			c.carries.Store(true)
+		}
+	}
+	return c.carries.Load()
 }
 
 // resolve gives the first two addresses of host, IPv4 first; none when it does not resolve.
@@ -248,38 +314,53 @@ func (c *checker) resolve(host string) []netip.Addr {
 	return append(v4, v6...)[:min(2, len(v4)+len(v6))]
 }
 
-// run is the quick tier for one target. ok is false when the context ended before it was settled.
-func (c *checker) run(j job) (fd Found, ok bool) {
-	found := func(outcome string, strategy int) (Found, bool) {
-		return Found{Target: j.t, Outcome: outcome, Strategy: strategy, At: c.f.mem.now()}, c.ctx.Err() == nil
-	}
+// found is a result for j; ok is false when the context has ended.
+func (c *checker) found(j job, outcome string, strategy int) (fd Found, ok bool) {
+	return Found{Target: j.t, Outcome: outcome, Strategy: strategy, At: c.f.mem.now()}, c.ctx.Err() == nil
+}
+
+// run is the quick tier for one target. ok is false when the context ended before it was settled, and when the page
+// began and froze on both ordinary connections: then frozen is where it was asked for, and climb is to follow.
+func (c *checker) run(j job) (fd Found, ok bool, frozen []netip.Addr) {
 	addrs := c.resolve(j.host)
 	if c.ctx.Err() != nil {
-		return Found{}, false
+		return Found{}, false, nil
 	}
 	if len(addrs) == 0 {
-		return found(OutNoAddress, 0)
+		fd, ok = c.found(j, OutNoAddress, 0)
+		return fd, ok, nil
 	}
 
-	var opened, connected [2]bool
+	var as [2]fetched // as it is
 	var wg sync.WaitGroup
-	for i := range opened {
+	for i := range as {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			opened[i], connected[i] = c.fetch(c.ctx, j.host, j.path, addrs, plain())
+			if as[i] = c.fetch(c.ctx, j.host, j.path, addrs, plain()); as[i].full {
+				c.carries.Store(true)
+			}
 		}()
 	}
 	wg.Wait()
 	switch {
 	case c.ctx.Err() != nil:
-		return Found{}, false
-	case opened[0] && opened[1]:
-		return found(OutSelf, 1)
-	case !connected[0] && !connected[1]:
-		return found(OutAddressClosed, 0)
+		return Found{}, false, nil
+	case as[0].opened && as[1].opened:
+		fd, ok = c.found(j, OutSelf, 1)
+	case !as[0].connected && !as[1].connected:
+		fd, ok = c.found(j, OutAddressClosed, 0)
+	case as[0].stalled && as[1].stalled:
+		return Found{}, false, addrs
+	default:
+		fd, ok = c.climb(j, addrs, OutExhausted)
 	}
+	return fd, ok, nil
+}
 
+// climb tries the strategies of the set for one target; nothing is the outcome when none of them opens it.
+func (c *checker) climb(j job, addrs []netip.Addr, nothing string) (Found, bool) {
+	var wg sync.WaitGroup
 	for from := 0; from < len(j.cands) && c.ctx.Err() == nil; from += checkBatch {
 		batch := j.cands[from:min(from+checkBatch, len(j.cands))]
 		wins := make([]bool, len(batch))
@@ -287,7 +368,7 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				wins[i], _ = c.fetch(c.ctx, j.host, j.path, addrs, s)
+				wins[i] = c.fetch(c.ctx, j.host, j.path, addrs, s).opened
 			}()
 		}
 		wg.Wait()
@@ -297,10 +378,10 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 			}
 			sure := true
 			for k := 0; k < checkSure && sure; k++ {
-				sure, _ = c.fetch(c.ctx, j.host, j.path, addrs, s)
+				sure = c.fetch(c.ctx, j.host, j.path, addrs, s).opened
 			}
 			if sure {
-				return found(OutBypass, s.Num)
+				return c.found(j, OutBypass, s.Num)
 			}
 			break // only the first one that opened it is asked to prove it
 		}
@@ -308,7 +389,7 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 	if c.ctx.Err() != nil {
 		return Found{}, false
 	}
-	return found(OutExhausted, 0)
+	return c.found(j, nothing, 0)
 }
 
 // allowlist says whether the network lets through only what it lists: the controls of the country open, and no
@@ -333,9 +414,9 @@ func (c *checker) allowlist() bool {
 				if len(addrs) == 0 {
 					return
 				}
-				o, k := c.fetch(c.ctx, strings.ToLower(u.Hostname()), u.RequestURI(), addrs, plain())
+				r := c.fetch(c.ctx, strings.ToLower(u.Hostname()), u.RequestURI(), addrs, plain())
 				mu.Lock()
-				opened, connected = opened || o, connected || k
+				opened, connected = opened || r.opened, connected || r.connected
 				mu.Unlock()
 			}()
 		}

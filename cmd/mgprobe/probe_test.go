@@ -54,6 +54,7 @@ func tlsServer(t *testing.T, h2 bool) (*httptest.Server, *x509.CertPool) {
 		}
 	}))
 	srv.EnableHTTP2 = h2
+	srv.TLS = &tls.Config{DynamicRecordSizingDisabled: true} // records of 16 KB, as most servers send them
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return srv, testRoots(srv)

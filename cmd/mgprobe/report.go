@@ -106,7 +106,14 @@ func render(rep *Report) string {
 	w("")
 	w("=== Зарубежные датацентры: обрыв после 16-20 КБ ===")
 	w("Скачивание до 256 КБ без обхода, одним соединением; на TLS 1.3 (лицо chrome-small) и на TLS 1.2 (лицо tls12).")
+	w("В строках FREEZE-16K КБ считаются по всему соединению, вместе с рукопожатием TLS.")
 	for _, l := range bigLines(rep.Big) {
+		w("%s", l)
+	}
+	if len(rep.Stall.Tries) > 0 {
+		w("Где скачивание оборвалось, оно повторено без обхода и со способами, по %d КБ, до %d раз каждый. Способ помог, если файл пришёл %d раза.", stallLimit>>10, stallTries, stallSure)
+	}
+	for _, l := range stallLines(rep.Stall) {
 		w("%s", l)
 	}
 
@@ -317,7 +324,7 @@ func bigLines(big []BigResult) []string {
 		if r.Outcome != outOK {
 			return outcomeCode[r.Outcome] + " " + r.Detail
 		}
-		s := fmt.Sprintf("%d КБ, %s", r.Bytes>>10, r.End)
+		s := fmt.Sprintf("%d КБ, %s", r.came()>>10, r.End)
 		if r.Freeze {
 			s += " FREEZE-16K"
 		}
@@ -345,7 +352,7 @@ func bigLines(big []BigResult) []string {
 			froze = append(froze, p)
 			for _, r := range []BigResult{a, b} {
 				if r.Freeze {
-					stops = append(stops, r.Bytes>>10)
+					stops = append(stops, r.came()>>10)
 					break
 				}
 			}
@@ -654,6 +661,9 @@ func summarize(rep *Report) []string {
 
 	big := bigLines(rep.Big)
 	out = append(out, big[len(big)-1])
+	if rep.Stall.Frozen > 0 {
+		out = append(out, stallLines(rep.Stall)...)
+	}
 
 	// QUIC
 	for _, h := range quicHosts {
