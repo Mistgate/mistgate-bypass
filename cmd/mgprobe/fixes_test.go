@@ -53,6 +53,31 @@ func TestStall(t *testing.T) {
 	}
 }
 
+// Of a page longer than Limit the rest is left where it is: over HTTP/1.1 closing the body can read it (a chunked one here).
+func TestLongPageIsNotReadToItsEnd(t *testing.T) {
+	const page = 32 << 20
+	sent := make(chan int, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := 0
+		defer func() { sent <- n }()
+		for n < page {
+			k, err := w.Write(make([]byte, 32<<10))
+			if n += k; err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	p := testProber(portOf(srv.Listener.Addr()), testRoots(srv))
+	r := p.page(context.Background(), testHost, loopback, faces[0], plainStrategy(p))
+	if r.Outcome != outOK || r.End != "limit" || r.Bytes != bodyLimit || r.ALPN == "h2" {
+		t.Fatalf("%+v", r)
+	}
+	if n := <-sent; n >= page { // what the buffers of the system took is not known, the whole page is too much for them
+		t.Errorf("all the %d bytes were read", n)
+	}
+}
+
 // What the run's own time cut short is "skipped", never a block.
 func TestOutOfTime(t *testing.T) {
 	silent := rawServer(t, func(c net.Conn) { readHello(c); time.Sleep(2 * time.Second); c.Close() })
