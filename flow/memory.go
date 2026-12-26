@@ -937,8 +937,12 @@ func (m *Memory) begin() (*netMem, time.Time) {
 // Nothing else is touched: no win, no harm, no mark.
 //
 // froze: the check saw the ordinary connection bring the start of the page and freeze, and s bring it past that. An
-// ordinary connection made meanwhile is no witness then: the ladder calls it open at its first bytes.
-func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze bool) {
+// ordinary connection made meanwhile is no witness then: the ladder calls it open at its first bytes. It says the same of
+// a strategy that freezes, but the check has not tried that one alone, so a strategy that won meanwhile is left.
+//
+// short: the check read only the start of the page. "Opens as it is" does not take a strategy away then, however old it
+// is: the strategy may be there because the download froze.
+func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze, short bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if nm != m.cur || m.curKey == "" {
@@ -947,13 +951,20 @@ func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze bool)
 	now := m.now()
 	if t.part.ok() {
 		p := nm.parts[t.part]
-		if (nm.wrote[t.part].After(since) && !(froze && p != nil && p.strategy == 1)) || (s == 1 && p != nil && p.strategy > 1 && now.Sub(p.at) <= freshFor) {
+		if (nm.wrote[t.part].After(since) && !(froze && p != nil && p.strategy == 1)) || (s == 1 && p != nil && p.strategy > 1 && (short || now.Sub(p.at) <= freshFor)) {
 			return
 		}
 		m.setPart(nm, t.part, s, now)
+		// A record of the name, where it has one, goes before that of the part (hint): "as it is" there would win.
+		if n := m.lookup(nm, t); froze && n != nil && n.strategy <= 1 {
+			n.strategy, n.at, n.fails = s, now, 0
+		}
 		return
 	}
 	n := m.lookup(nm, t)
+	if short && s == 1 && n != nil && n.strategy > 1 {
+		return
+	}
 	if !nm.wrote[siteStamp(t.name)].After(since) || (froze && n != nil && n.strategy == 1) {
 		m.set(nm, t, m.nameRec(nm, t), s, now)
 	}

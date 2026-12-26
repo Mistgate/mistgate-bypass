@@ -21,6 +21,8 @@ import (
 // bodyProbe bytes of it have come, or all of a shorter one. A short page therefore says nothing about such a path.
 const (
 	bodyProbe = 64 << 10
+	// bodyShort is what a short look reads: that the server went on answering, and nothing of the rest.
+	bodyShort = 1 << 10
 	// bodyQuiet is the silence that means the transfer has stopped for good.
 	bodyQuiet = 6 * time.Second
 	// bodyTime is when a transfer that is still coming is let be: the site is slow, and it is alive.
@@ -33,7 +35,7 @@ const (
 // fetched is what one fetch has found.
 type fetched struct {
 	connected bool // a connection was made at all, which is what tells a closed address from a filtered one
-	opened    bool // the page came: bodyProbe bytes, all of a shorter one, or a slow one that was still coming
+	opened    bool // the page came: bodyProbe bytes, all of a shorter one, or a slow one that was still coming; short: its start
 	stalled   bool // the answer began, and then nothing came for bodyQuiet; a connection that was broken is not this
 	full      bool // bodyProbe bytes came: the line carries a large answer
 }
@@ -48,15 +50,17 @@ type fetcher struct {
 	quiet time.Duration // bodyQuiet
 	body  time.Duration // bodyTime
 	sem   chan struct{} // one token per open connection
+	got   atomic.Int64  // bytes read so far by the fetches that are not short
 }
 
 // fetch makes one full attempt as a browser would: connect (to the addresses in turn, until one answers its SYN),
-// send the ClientHello as s says, check the certificate, GET path, read the start of the body. The error is not
+// send the ClientHello as s says, check the certificate, GET path, read the start of the body: bodyProbe bytes, or, when
+// short, bodyShort bytes within try, and then neither stalled nor full is ever said. The error is not
 // returned: it holds addresses, and no caller needs more than what fetched says.
 //
 // ponytail: this is mgprobe's fetch without the faces, the timings and the report. Copied, not shared: mgprobe's
 // types would come with it into the API of the library. One face (chrome), one GET, no speed.
-func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Addr, s dpi.Strategy) (r fetched) {
+func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Addr, s dpi.Strategy, short bool) (r fetched) {
 	select { // the wait for a token is not part of Try
 	case u.sem <- struct{}{}:
 		defer func() { <-u.sem }()
@@ -86,6 +90,9 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
 
 	raw := &firstSend{Conn: conn, f: u.f, tcp: conn, s: s}
+	if !short {
+		raw.got = &u.got
+	}
 	uc := utls.UClient(raw, &utls.Config{ServerName: host, RootCAs: u.roots}, utls.HelloChrome_Auto)
 	if uc.HandshakeContext(ctx) != nil {
 		return r
@@ -103,7 +110,11 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	// than quiet to bring one.
 	shaken := raw.heard.Load().bytes
 	read, headers := make(chan error, 1), make(chan struct{})
-	go func() { read <- readPage(uc, req, headers) }()
+	want := int64(bodyProbe)
+	if short {
+		want = bodyShort
+	}
+	go func() { read <- readPage(uc, req, want, headers) }()
 	look := time.NewTicker(u.quiet / 20)
 	defer look.Stop()
 	answered := false   // its headers have been read
@@ -111,12 +122,15 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	for {
 		select {
 		case err := <-read: // the end of ctx closes the connection and comes here as an error
-			r.full = err == nil
+			r.full = err == nil && !short
 			r.opened = err == nil || err == io.EOF
 			return r
 		case <-headers:
 			headers, answered = nil, true
 		case <-look.C:
+		}
+		if short {
+			continue // try ends it
 		}
 		last := raw.heard.Load()
 		if began.IsZero() {
@@ -135,9 +149,9 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	}
 }
 
-// readPage asks for the page and reads bodyProbe bytes of it: nil when they have come, io.EOF when it was shorter. It
+// readPage asks for the page and reads want bytes of it: nil when they have come, io.EOF when it was shorter. It
 // closes headers when the headers of the answer have come.
-func readPage(uc *utls.UConn, req *http.Request, headers chan<- struct{}) (err error) {
+func readPage(uc *utls.UConn, req *http.Request, want int64, headers chan<- struct{}) (err error) {
 	var resp *http.Response
 	if uc.ConnectionState().NegotiatedProtocol == "h2" {
 		var cc *http2.ClientConn
@@ -150,13 +164,16 @@ func readPage(uc *utls.UConn, req *http.Request, headers chan<- struct{}) (err e
 		if err = req.Write(uc); err == nil {
 			resp, err = http.ReadResponse(bufio.NewReader(uc), req)
 		}
+		if err == nil { // Close of a chunked body reads it to its end, however long; the connection is closed anyway
+			resp.Body = io.NopCloser(resp.Body)
+		}
 	}
 	if err != nil {
 		return errNoAnswer
 	}
 	defer resp.Body.Close()
 	close(headers)
-	_, err = io.CopyN(io.Discard, resp.Body, bodyProbe)
+	_, err = io.CopyN(io.Discard, resp.Body, want)
 	return err
 }
 
@@ -174,6 +191,7 @@ type firstSend struct {
 	done bool
 
 	heard atomic.Pointer[heard]
+	got   *atomic.Int64 // where the bytes are added up; nil: nowhere
 }
 
 // heard is what a connection has brought: how much, and when the last of it.
@@ -185,6 +203,9 @@ type heard struct {
 func (w *firstSend) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
+		if w.got != nil {
+			w.got.Add(int64(n))
+		}
 		var was heard // one goroutine reads at a time
 		if h := w.heard.Load(); h != nil {
 			was = *h
