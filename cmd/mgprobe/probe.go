@@ -253,7 +253,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 		if err = req.Write(uc); err == nil {
 			resp, err = http.ReadResponse(bufio.NewReader(uc), req)
 		}
-		if err == nil { // Close of a chunked body reads it to its end, however long; the connection is closed anyway
+		if err == nil { // Close can read the rest of the page, however long; the connection is closed anyway
 			resp.Body = io.NopCloser(resp.Body)
 		}
 	}
