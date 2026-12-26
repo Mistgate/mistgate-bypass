@@ -935,7 +935,10 @@ func (m *Memory) begin() (*netMem, time.Time) {
 // of the same one, or the watchdog dropping it) is left alone: a connection that was made is a better witness than a
 // probe. A part that has a fresh strategy is not taken down to "opens as it is" by a check, as a win does not take it.
 // Nothing else is touched: no win, no harm, no mark.
-func (m *Memory) learn(nm *netMem, t target, s int, since time.Time) {
+//
+// froze: the check saw the ordinary connection bring the start of the page and freeze, and s bring it past that. An
+// ordinary connection made meanwhile is no witness then: the ladder calls it open at its first bytes.
+func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if nm != m.cur || m.curKey == "" {
@@ -944,13 +947,14 @@ func (m *Memory) learn(nm *netMem, t target, s int, since time.Time) {
 	now := m.now()
 	if t.part.ok() {
 		p := nm.parts[t.part]
-		if nm.wrote[t.part].After(since) || (s == 1 && p != nil && p.strategy > 1 && now.Sub(p.at) <= freshFor) {
+		if (nm.wrote[t.part].After(since) && !(froze && p != nil && p.strategy == 1)) || (s == 1 && p != nil && p.strategy > 1 && now.Sub(p.at) <= freshFor) {
 			return
 		}
 		m.setPart(nm, t.part, s, now)
 		return
 	}
-	if !nm.wrote[siteStamp(t.name)].After(since) {
+	n := m.lookup(nm, t)
+	if !nm.wrote[siteStamp(t.name)].After(since) || (froze && n != nil && n.strategy == 1) {
 		m.set(nm, t, m.nameRec(nm, t), s, now)
 	}
 }

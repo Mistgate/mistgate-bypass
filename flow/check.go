@@ -87,8 +87,8 @@ var lineChecks = []string{
 // A page is open when 64 KiB of it have come, or the whole of a shorter one. OutStalls is only said on a line that is
 // known to carry a large answer: another target that opens as it is, or one of a few well-known pages
 // (lineChecks, asked as they are), has brought its 64 KiB. Without that the target is left out. Targets that freeze are
-// worked on after all the others, so that a Budget they use up
-// leaves out only them. A target whose page is short opens on a path that stalls: nothing here can tell.
+// worked on after all the others, so that a Budget they use up leaves out only them.
+// A target whose page is short opens on a path that stalls: nothing here can tell.
 //
 // When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the
 // world, they are fetched: if the country's opens and no other connects, the network allows only what is listed and
@@ -96,7 +96,7 @@ var lineChecks = []string{
 //
 // It makes real connections to the names of the targets with a ClientHello cut as the strategies say: it is for a
 // person who has asked for it, and for a network that is new. Progress hears of the targets that closed after all
-// the others have ended, because a closed target is not known to be closed or allowed-only before that.
+// the others have ended or frozen, because a closed target is not known to be closed or allowed-only before that.
 func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	if p.Resolve == nil || p.Dial == nil {
 		return nil
@@ -140,6 +140,7 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	}
 	res := make([]Found, len(targets))
 	done := make([]bool, len(targets))
+	froze := make([][]netip.Addr, len(jobs)) // of a job whose page froze: where it was asked for
 	work := func(n int, do func(i int) (Found, bool)) { // n jobs, checkWorkers at a time, in order
 		var wg sync.WaitGroup
 		todo := make(chan int)
@@ -159,7 +160,7 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 						continue // reported below
 					case OutSelf, OutBypass:
 						if ctx.Err() == nil {
-							f.mem.learn(nm, j.mt, fd.Strategy, since)
+							f.mem.learn(nm, j.mt, fd.Strategy, since, froze[i] != nil)
 						}
 					}
 					report(fd)
@@ -179,12 +180,27 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	}
 	// A frozen page takes the longest to work on, some 6 s for each strategy, and what it means depends on the others:
 	// such targets wait until all the rest are done.
-	froze := make([][]netip.Addr, len(jobs))
 	work(len(jobs), func(i int) (Found, bool) {
 		fd, ok, addrs := c.run(jobs[i])
 		froze[i] = addrs
 		return fd, ok
 	})
+	closed := 0
+	for _, j := range jobs {
+		if done[j.i] && res[j.i].Outcome == OutAddressClosed {
+			closed++
+		}
+	}
+	// One target that is not closed is enough to know that the network does not allow only what is listed. The closed
+	// ones are settled then, and a Budget that the frozen ones use up does not take that away.
+	settled := closed < len(jobs) && ctx.Err() == nil
+	if settled {
+		for _, r := range res {
+			if r.Outcome == OutAddressClosed {
+				report(r)
+			}
+		}
+	}
 	if slices.ContainsFunc(froze, func(a []netip.Addr) bool { return a != nil }) && c.lineCarries() {
 		work(len(jobs), func(i int) (Found, bool) {
 			if froze[i] == nil {
@@ -194,12 +210,6 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 		})
 	}
 
-	closed := 0
-	for _, j := range jobs {
-		if done[j.i] && res[j.i].Outcome == OutAddressClosed {
-			closed++
-		}
-	}
 	if closed == len(jobs) && ctx.Err() == nil && c.allowlist() {
 		for _, j := range jobs {
 			res[j.i].Outcome = OutAllowlist
@@ -210,7 +220,7 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 		if !done[i] {
 			continue
 		}
-		if o := res[i].Outcome; o == OutAddressClosed || o == OutAllowlist {
+		if o := res[i].Outcome; !settled && (o == OutAddressClosed || o == OutAllowlist) {
 			if ctx.Err() != nil {
 				continue // not known to be closed or allowed-only: the check was cut short
 			}
