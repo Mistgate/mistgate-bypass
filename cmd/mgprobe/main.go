@@ -43,6 +43,7 @@ type Report struct {
 	DNS         []DNSResult      `json:"dns"`
 	TLS         []TLSResult      `json:"tls"`
 	Big         []BigResult      `json:"big_files"`
+	Stall       StallReport      `json:"stall"`
 	Speed       []SpeedResult    `json:"speed"`
 	QUIC        []QUICResult     `json:"quic"`
 	MTProto     []MTResult       `json:"mtproto"`
@@ -295,6 +296,7 @@ func (p *prober) run(ctx context.Context, input Input) *Report {
 	p.expect("env", 1)
 	p.expect("dns", len(names))
 	p.expect("big", 2*len(bigFiles))
+	p.expect("stall", stallTries)
 	p.expect("quic", len(quicHosts)*len(quicVariants()))
 	p.expect("mtproto", len(telegramDCs)*len(mtVariants))
 	p.expect("voice-tls", len(p.voice.tcpPorts))
@@ -420,6 +422,10 @@ func (p *prober) run(ctx context.Context, input Input) *Report {
 		mu.Lock()
 		rep.Big = r
 		mu.Unlock()
+		s := p.stalls(tlsCtx, r, addrs)
+		mu.Lock()
+		rep.Stall = s
+		mu.Unlock()
 	}()
 	quicCtx, quicCancel := context.WithTimeout(ctx, 75*time.Second)
 	defer quicCancel()
@@ -446,7 +452,7 @@ func (p *prober) run(ctx context.Context, input Input) *Report {
 		}()
 	}
 	wg.Wait()
-	for _, s := range []string{"tls", "big", "quic", "mtproto", "voice-tls", "voice-udp", "voice-hold"} {
+	for _, s := range []string{"tls", "big", "stall", "quic", "mtproto", "voice-tls", "voice-udp", "voice-hold"} {
 		p.finish(s)
 	}
 

@@ -61,6 +61,7 @@ type chk struct {
 	dialWait time.Duration                      // how long a Dial takes
 	inReq    int                                // requests the server is answering now
 	maxReq   int                                // the most there have been at once
+	page     int                                // bytes of the page; 0: 4096
 	reqPause time.Duration                      // how long the server holds a request: connections stay open for that long
 }
 
@@ -73,10 +74,13 @@ func newChk(t *testing.T, pred dpitest.Predicate, act dpitest.Action, quick []in
 		e.mu.Lock()
 		e.inReq++
 		e.maxReq = max(e.maxReq, e.inReq)
-		pause := e.reqPause
+		pause, page := e.reqPause, e.page
 		e.mu.Unlock()
 		time.Sleep(pause)
-		w.Write(bytes.Repeat([]byte("x"), 4096))
+		if page == 0 {
+			page = 4096
+		}
+		w.Write(bytes.Repeat([]byte("x"), page))
 		e.mu.Lock()
 		e.inReq--
 		e.mu.Unlock()

@@ -26,6 +26,7 @@ func (p *prober) gentle() {
 	p.gap, p.together, p.faces = mobileGap, 3, faces[:1]
 	p.tiers = map[string]tier{"www.youtube.com": tierFull, "discord.com": tierFull}
 	p.lead = p.lead[:min(2, len(p.lead))]
+	p.stallHosts, p.stallTogether = 1, 1
 	p.fakeLimit, p.fakeControls, p.fakeBlocked = 20, 2, 1
 }
 
@@ -210,5 +211,6 @@ func voidAfter(rep *Report, fromMs int64) {
 			t.Verdict = "skipped"
 		}
 	}
+	rep.Stall = StallReport{Frozen: rep.Stall.Frozen, Cut: true}
 	rep.Voice.Hold = nil // a flow held over the interruption would read as cut by a filter
 }

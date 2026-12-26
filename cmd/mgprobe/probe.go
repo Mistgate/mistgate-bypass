@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mistgate/mistgate-bypass/dpi"
@@ -37,6 +38,10 @@ type prober struct {
 	mt        time.Duration // wait for the messenger answer
 	freeze    time.Duration // silence that ends a download
 	quiet     time.Duration // silence that breaks off the answer of a page
+
+	stallIdle     time.Duration // 0: the constant; the same for the experiment of stall.go
+	stallHosts    int           // providers it asks
+	stallTogether int           // connections to one of them at a time
 
 	// The pace of the run, see pace.go.
 	gap          time.Duration // between two attempts to one address
@@ -65,7 +70,7 @@ type prober struct {
 
 // Progress is one step of a run: which part of it moved, how far the whole run is, and a line for a person.
 type Progress struct {
-	Stage       string // env, dns, tls, big, quic, mtproto, voice-tls, voice-udp, voice-hold, speed or fake
+	Stage       string // env, dns, tls, big, stall, quic, mtproto, voice-tls, voice-udp, voice-hold, speed or fake
 	Done, Total int
 	Text        string // empty when only the count moved
 }
@@ -84,6 +89,7 @@ func newProber(progress func(Progress)) *prober {
 		port: 443, doh: dohEndpoints, progress: progress, ladder: ladder, lead: leading(ladder), tiers: hostTiers,
 		voice: defaultVoice(), canFake: dpi.CanFake, left: map[string]int{},
 		dial: dialTimeout, handshake: handshakeTime, response: responseTime, mt: mtprotoTime, freeze: freezeIdle, quiet: idleTime,
+		stallHosts: 3, stallTogether: 4,
 		gap: homeGap, together: 64, faces: faces, watched: services[0].Hosts, watchEvery: watchEvery, recheck: recheck, tick: time.Second,
 		clock: func() time.Time { return time.Now().Round(0) }, // Round drops the monotonic reading: the wall clock is wanted
 		system: func(ctx context.Context, name string) ([]netip.Addr, error) {
@@ -167,6 +173,7 @@ type fetchReq struct {
 	Idle       time.Duration // no data for this long ends the reading; at least Total means no separate limit
 	Partial    bool          // an answer that breaks off still counts: the speed and hosting checks judge it themselves
 	Agent      string        // User-Agent; empty: the browser's
+	Range      bool          // ask for Limit bytes of the file and no more
 }
 
 // fetch does one full attempt: connect, handshake with the strategy and face, GET, read the body.
@@ -202,7 +209,8 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	if q.Wait > 0 {
 		first = &waitFirst{Conn: conn, tcp: conn, s: q.Strat, wait: q.Wait}
 	}
-	uc, err := q.Face.handshake(ctx, first, q.Host, p.roots)
+	raw := &heardConn{Conn: first}
+	uc, err := q.Face.handshake(ctx, raw, q.Host, p.roots)
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
 		var ua x509.UnknownAuthorityError
@@ -222,6 +230,9 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	req.Header.Set("User-Agent", cmp.Or(q.Agent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"))
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Encoding", "identity")
+	if q.Range {
+		req.Header.Set("Range", "bytes=0-"+strconv.FormatInt(q.Limit-1, 10))
+	}
 	sent := time.Now()
 	var resp *http.Response
 	if st.NegotiatedProtocol == "h2" {
@@ -251,7 +262,6 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	end := got.Add(q.Total)
 	buf := make([]byte, 32<<10)
 	var n int64
-	last := got // of the last data
 	for n < q.Limit {
 		d := time.Now().Add(q.Idle)
 		if d.After(end) {
@@ -260,9 +270,6 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 		_ = conn.SetDeadline(d)
 		k, err := resp.Body.Read(buf[:min(int64(len(buf)), q.Limit-n)])
 		n += int64(k)
-		if k > 0 {
-			last = time.Now()
-		}
 		if q.Body != nil {
 			q.Body.Write(buf[:k])
 		}
@@ -275,7 +282,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 			// http2 hides the deadline error inside its own, so the clock is asked too
 			if r.End == outSilence || !time.Now().Before(d.Add(-time.Millisecond)) {
 				r.End = "idle-timeout"
-				if time.Since(last) < q.Idle/2 {
+				if time.Since(raw.last()) < q.Idle/2 {
 					r.End = "timeout" // data was still coming when the time for the body ran out
 				}
 			}
@@ -295,6 +302,29 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 		r.Kbps = n * 8 / ms
 	}
 	return r
+}
+
+// heardConn remembers when the other side last sent anything. The body cannot say it: a chunked one hands its data over
+// together with the error that ended the wait for more, and a TLS record is not in it before its last byte.
+type heardConn struct {
+	net.Conn
+	at atomic.Pointer[time.Time]
+}
+
+func (c *heardConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		now := time.Now()
+		c.at.Store(&now)
+	}
+	return n, err
+}
+
+func (c *heardConn) last() (t time.Time) {
+	if p := c.at.Load(); p != nil {
+		t = *p
+	}
+	return t
 }
 
 func tlsName(v uint16) string {

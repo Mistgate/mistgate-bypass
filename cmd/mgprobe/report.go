@@ -109,6 +109,10 @@ func render(rep *Report) string {
 	for _, l := range bigLines(rep.Big) {
 		w("%s", l)
 	}
+	w("Где скачивание оборвалось, оно повторено без обхода и со способами, по %d КБ, до %d раз каждый. Способ помог, если файл пришёл %d раза.", stallLimit>>10, stallTries, stallSure)
+	for _, l := range stallLines(rep.Stall) {
+		w("%s", l)
+	}
 
 	w("")
 	w("=== Скорость загрузки ===")
@@ -654,6 +658,9 @@ func summarize(rep *Report) []string {
 
 	big := bigLines(rep.Big)
 	out = append(out, big[len(big)-1])
+	if rep.Stall.Frozen > 0 {
+		out = append(out, stallLines(rep.Stall)...)
+	}
 
 	// QUIC
 	for _, h := range quicHosts {
