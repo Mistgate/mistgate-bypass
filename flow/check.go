@@ -406,7 +406,7 @@ func (c *checker) run(j job) (fd Found, ok bool, frozen []netip.Addr) {
 // a short look is no use: when the traffic is used up there is no result.
 func (c *checker) climb(j job, addrs []netip.Addr, nothing string) (Found, bool) {
 	var wg sync.WaitGroup
-	short := c.short(nothing == OutStalls) // of the last batch; the set may have no strategy for the target
+	short := nothing != OutStalls && c.short(false) // of the last batch; the set may have no strategy for the target
 	for from := 0; from < len(j.cands) && c.ctx.Err() == nil; from += checkBatch {
 		short = c.short(nothing == OutStalls)
 		if short && nothing == OutStalls {

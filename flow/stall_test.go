@@ -253,23 +253,48 @@ func TestShortLookKeepsTheWayPastAStall(t *testing.T) {
 	}
 }
 
-// The record of the name goes before that of the part: a strategy it had before the check, which freezes, gives way.
+// The record of the name goes before that of the part: a strategy it had before the check, which freezes, gives way,
+// whether the ordinary connection freezes too or is cut at once.
 func TestCheckReplacesAnOldWayOfTheName(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		mt := liveTarget(svcSite)
+		named, line := dpitest.NameInOneRecord(dpitest.OutOfBand, mt.name), dpitest.NameInOneRecord(dpitest.OutOfBand, "line.example.com")
+		e, p := newStall(t, func(f dpitest.Flight) bool { return named(f) && !line(f) }, dpitest.Silence, 16<<10, false, "https://line.example.com/")
+		e.ownDial(t, []int{3, 4, 2, 5}, func([]byte) bool { return cut })
+		e.mem.record(e.mem.cur, verdict{t: mt, fail: failUnreachable, pause: time.Second})
+		e.clk.Advance(time.Minute)
+		e.mem.record(e.mem.cur, verdict{t: mt, winner: 5, ladder: true})
+		e.clk.Advance(time.Hour)
+		if _, h := e.mem.plan(mt); h.first != 5 {
+			t.Fatalf("the stand starts with %d", h.first)
+		}
+		if got := e.f.Check(ctx, []Target{svcSite}, p); len(got) != 1 || got[0].Strategy != 2 {
+			t.Fatalf("cut %v: found %+v", cut, got)
+		}
+		if _, h := e.mem.plan(mt); h.first != 2 {
+			t.Errorf("cut %v: the next connection starts with %d", cut, h.first)
+		}
+	}
+}
+
+// What says nothing against the way of the name leaves it: a page that opens as it is, and a look at the start of one.
+func TestCheckLeavesTheWayOfTheName(t *testing.T) {
 	mt := liveTarget(svcSite)
-	named, line := dpitest.NameInOneRecord(dpitest.OutOfBand, mt.name), dpitest.NameInOneRecord(dpitest.OutOfBand, "line.example.com")
-	e, p := newStall(t, func(f dpitest.Flight) bool { return named(f) && !line(f) }, dpitest.Silence, 16<<10, false, "https://line.example.com/")
+	e, p := newStall(t, dpitest.NameInOneRecord(dpitest.OutOfBand, mt.name), dpitest.Silence, 16<<10, false)
 	e.mem.record(e.mem.cur, verdict{t: mt, fail: failUnreachable, pause: time.Second})
 	e.clk.Advance(time.Minute)
 	e.mem.record(e.mem.cur, verdict{t: mt, winner: 5, ladder: true})
-	e.clk.Advance(time.Hour)
-	if _, h := e.mem.plan(mt); h.first != 5 {
-		t.Fatalf("the stand starts with %d", h.first)
-	}
-	if got := e.f.Check(ctx, []Target{svcSite}, p); len(got) != 1 || got[0].Strategy != 2 {
-		t.Fatalf("found %+v", got)
-	}
-	if _, h := e.mem.plan(mt); h.first != 2 {
-		t.Errorf("the next connection starts with %d", h.first)
+	e.clk.Advance(freshFor + time.Hour)
+	e.flt.SetAfter(1 << 20) // the whole page comes
+	for _, want := range []int{1, 3} {
+		if got := e.f.Check(ctx, []Target{svcSite}, p); len(got) != 1 || got[0].Strategy != want {
+			t.Fatalf("found %+v, want %d", got, want)
+		}
+		if n := e.mem.lookup(e.mem.cur, mt); n == nil || n.strategy != 5 {
+			t.Errorf("after %d the name says %+v", want, n)
+		}
+		p.Short = true
+		e.ownDial(t, []int{3, 4, 2, 5}, func([]byte) bool { return true })
 	}
 }
 
@@ -331,6 +356,12 @@ func TestCheckStallWithoutTraffic(t *testing.T) {
 	n := e.flt.Accepted()
 	if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 0 || e.flt.Accepted() != n+3 {
 		t.Errorf("found %+v, %d connections", got, e.flt.Accepted()-n)
+	}
+	// with no strategy to try nothing more is read: the looks were whole, and the result says so
+	lineChecks = []string{"https://example.com/"}
+	e.ownDial(t, nil, func([]byte) bool { return false })
+	if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 1 || got[0].Outcome != OutStalls || got[0].Short {
+		t.Errorf("found %+v", got)
 	}
 }
 

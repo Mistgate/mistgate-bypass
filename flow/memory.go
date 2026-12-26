@@ -959,9 +959,9 @@ func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze, shor
 			return
 		}
 		m.setPart(nm, t.part, s, now)
-		// A record of the name, where it has one, goes before that of the part (hint), so what it says would
-		// win: "as it is", or a strategy from before the check. One that won meanwhile has returned above.
-		if n := m.lookup(nm, t); froze && n != nil {
+		// A record of the name, where it has one, goes before that of the part (hint), so what it says would win over the
+		// strategy that brought the page: "as it is", or one from before the check. One that won meanwhile has returned above.
+		if n := m.lookup(nm, t); s > 1 && !short && n != nil {
 			n.strategy, n.at, n.fails = s, now, 0
 		}
 		return
