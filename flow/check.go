@@ -67,7 +67,8 @@ const (
 	// checkTraffic is what one Check may receive while it reads pages up to bodyProbe. Then it only looks at their start
 	// (bodyShort): a handshake and a TLS record, some 20 KB for each connection, not counted here. A quarter is kept
 	// for the pages that freeze. What has begun is not cut, and that can be a batch of strategies with its confirmations
-	// for each of checkWorkers, so more comes than this: all together about 2 MB for a check of 24 targets.
+	// for each of checkWorkers, so more comes than this: all together about 2 MB for a check of 24 targets,
+	// and by estimate a little over 3 MB on a network where many of them need a strategy.
 	checkTraffic = 1 << 20
 )
 
@@ -405,7 +406,7 @@ func (c *checker) run(j job) (fd Found, ok bool, frozen []netip.Addr) {
 // a short look is no use: when the traffic is used up there is no result.
 func (c *checker) climb(j job, addrs []netip.Addr, nothing string) (Found, bool) {
 	var wg sync.WaitGroup
-	short := false
+	short := c.short(nothing == OutStalls) // of the last batch; the set may have no strategy for the target
 	for from := 0; from < len(j.cands) && c.ctx.Err() == nil; from += checkBatch {
 		short = c.short(nothing == OutStalls)
 		if short && nothing == OutStalls {

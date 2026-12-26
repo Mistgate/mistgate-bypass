@@ -181,10 +181,13 @@ func TestCheckShortLook(t *testing.T) {
 		}
 	})
 	t.Run("nothing opens", func(t *testing.T) {
-		e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 0, false)
-		p.Short = true
-		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 1 || got[0].Outcome != OutExhausted || !got[0].Short {
-			t.Errorf("found %+v", got)
+		for _, cands := range [][]int{{3, 4}, nil} {
+			e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 0, false)
+			e.ownDial(t, cands, func([]byte) bool { return false })
+			p.Short = true
+			if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 1 || got[0].Outcome != OutExhausted || !got[0].Short {
+				t.Errorf("strategies %v: found %+v", cands, got)
+			}
 		}
 	})
 }
@@ -276,9 +279,13 @@ func TestCheckKeepsTrafficForAStall(t *testing.T) {
 	e.ownDial(t, []int{2, 6, 18}, func(hello []byte) bool {
 		return !bytes.Contains(hello, []byte(stallName)) && !bytes.Contains(hello, []byte("line.example.com"))
 	})
-	p.traffic = 400 << 10
-	got := e.f.Check(ctx, []Target{stallSite, {Site: "example.com"}, {Site: "example.com"}, {Site: "example.com"}}, p)
-	if len(got) != 4 || got[0].Outcome != OutBypass || got[0].Strategy != 2 {
+	p.traffic = 800 << 10 // the quarter is twice what the control page takes
+	ts := []Target{stallSite}
+	for range 8 {
+		ts = append(ts, Target{Site: "example.com"})
+	}
+	got := e.f.Check(ctx, ts, p)
+	if len(got) != len(ts) || got[0].Outcome != OutBypass || got[0].Strategy != 2 {
 		t.Errorf("found %+v", got)
 	}
 }
