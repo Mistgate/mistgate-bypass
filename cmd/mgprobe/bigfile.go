@@ -78,8 +78,7 @@ func (p *prober) bigFile(ctx context.Context, b bigFile, addrs map[string][]neti
 			if t.Outcome == outOK && t.Status != 200 {
 				r.Outcome, r.Detail = outOther, "http status "+strconv.Itoa(t.Status) // a missing file is not a test result
 			}
-			// A stop inside the first TLS record hides the headers too: the answer began, and nothing of it can be read.
-			if t.Outcome == outSilence && t.TLS != "" && isFreeze("idle-timeout", t.Wire) {
+			if t.Hidden && isFreeze("idle-timeout", t.Wire) { // a stop inside the first TLS record
 				r.Outcome, r.Detail, r.End = outOK, "", "idle-timeout"
 			}
 			if r.Outcome == outOK {

@@ -55,14 +55,15 @@ type chk struct {
 	inDial   int
 	maxDial  int
 	dialed   []netip.AddrPort
-	closed   map[string]bool                    // addresses that do not answer the SYN
-	resolve  func(string) ([]netip.Addr, error) // nil: the table above
-	onDial   func()                             // called at every Dial, no lock held
-	dialWait time.Duration                      // how long a Dial takes
-	inReq    int                                // requests the server is answering now
-	maxReq   int                                // the most there have been at once
-	page     int                                // bytes of the page; 0: 4096; less: the server hangs up without an answer
-	reqPause time.Duration                      // how long the server holds a request: connections stay open for that long
+	closed   map[string]bool                          // addresses that do not answer the SYN
+	resolve  func(string) ([]netip.Addr, error)       // nil: the table above
+	onDial   func()                                   // called at every Dial, no lock held
+	dialWait time.Duration                            // how long a Dial takes
+	inReq    int                                      // requests the server is answering now
+	maxReq   int                                      // the most there have been at once
+	page     int                                      // bytes of the page; 0: 4096; less: the server hangs up without an answer
+	onReq    func(http.ResponseWriter, *http.Request) // called before the page is sent, no lock held
+	reqPause time.Duration                            // how long the server holds a request: connections stay open for that long
 }
 
 // newChk makes the stand. quick is the list of strategies of every country of the set, h2 whether the server speaks it.
@@ -70,13 +71,16 @@ func newChk(t *testing.T, pred dpitest.Predicate, act dpitest.Action, quick []in
 	t.Helper()
 	leakCheck(t)
 	e := &chk{t: t, clk: newClock(), roots: x509.NewCertPool(), closed: map[string]bool{}}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		e.inReq++
 		e.maxReq = max(e.maxReq, e.inReq)
-		pause, page := e.reqPause, e.page
+		pause, page, hook := e.reqPause, e.page, e.onReq
 		e.mu.Unlock()
 		time.Sleep(pause)
+		if hook != nil {
+			hook(w, r)
+		}
 		if page < 0 {
 			panic(http.ErrAbortHandler)
 		}

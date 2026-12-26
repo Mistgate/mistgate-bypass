@@ -156,6 +156,7 @@ type TLSResult struct {
 	ConnectMs int64  `json:"connect_ms,omitempty"` // the TCP connect
 	Again     bool   `json:"again,omitempty"`      // the ordinary connection repeated between strategies
 	Wire      int64  `json:"-"`                    // bytes the socket has brought, the handshake among them
+	Hidden    bool   `json:"-"`                    // the answer began and stopped before its headers could be read (Partial only)
 	Inspector string `json:"inspector,omitempty"`  // the certificate came from this antivirus or filter
 }
 
@@ -234,11 +235,16 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	if q.Range {
 		req.Header.Set("Range", "bytes=0-"+strconv.FormatInt(q.Limit-1, 10))
 	}
-	sent := time.Now()
+	sent, shaken := time.Now(), raw.bytes()
+	last := sent.Add(p.response + q.Total) // the end of it all
+	if q.Partial {
+		raw.wait(sent, p.response, last) // a slow line can take longer than that to bring the TLS record with the headers
+	}
 	var resp *http.Response
 	if st.NegotiatedProtocol == "h2" {
 		var cc *http2.ClientConn
-		if cc, err = (&http2.Transport{DisableCompression: true}).NewClientConn(uc); err == nil {
+		// Frames of 16 KB, as a browser takes them: of a longer one nothing can be read before its last byte.
+		if cc, err = (&http2.Transport{DisableCompression: true, MaxReadFrameSize: 16 << 10}).NewClientConn(uc); err == nil {
 			resp, err = cc.RoundTrip(req)
 		}
 	} else {
@@ -253,6 +259,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 			r.Outcome = outSilence
 		}
 		r.Detail = "after handshake: " + r.Detail
+		r.Hidden = q.Partial && r.Outcome == outSilence && raw.bytes()-shaken >= answerFrom && time.Since(raw.last()) >= p.response*9/10
 		return r
 	}
 	defer resp.Body.Close()
@@ -261,6 +268,9 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 
 	// Read with a deadline that moves: Idle after whatever the socket brings, but never past Total from the headers.
 	end := got.Add(q.Total)
+	if end.After(last) {
+		end = last
+	}
 	raw.wait(got, q.Idle, end)
 	buf := make([]byte, 32<<10)
 	var n int64
@@ -313,7 +323,7 @@ type heardConn struct {
 	dead time.Time     // the deadline in force
 }
 
-// wait starts the reading of the body: from now on every byte that comes moves the deadline.
+// wait starts a part of the reading: from now on every byte that comes moves the deadline.
 func (c *heardConn) wait(now time.Time, idle time.Duration, end time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

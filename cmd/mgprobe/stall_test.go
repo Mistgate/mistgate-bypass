@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
@@ -163,13 +164,12 @@ func TestStallAsksForLittle(t *testing.T) {
 	}
 }
 
-// A download that stops inside the first TLS record shows neither headers nor body, and is a stop all the same; a server
-// that is silent after the handshake is not.
-func TestBigFileStopsInTheFirstRecord(t *testing.T) {
+// oneWriteServer answers with the headers and 300 KB in one write, so that the headers are in a TLS record of 16 KB.
+func oneWriteServer(t *testing.T) (port int, roots *x509.CertPool) {
 	srv, roots := tlsServer(t, false)
 	cfg := srv.TLS.Clone()
 	cfg.DynamicRecordSizingDisabled, cfg.NextProtos = true, []string{"http/1.1"}
-	port := rawServer(t, func(c net.Conn) {
+	return rawServer(t, func(c net.Conn) {
 		tc := tls.Server(c, cfg)
 		if tc.Handshake() != nil {
 			return
@@ -177,7 +177,13 @@ func TestBigFileStopsInTheFirstRecord(t *testing.T) {
 		tc.Read(make([]byte, 4<<10))
 		tc.Write(append([]byte("HTTP/1.1 200 OK\r\nContent-Length: 307200\r\n\r\n"), make([]byte, 300<<10)...))
 		io.Copy(io.Discard, tc)
-	})
+	}), roots
+}
+
+// A download that stops inside the first TLS record shows neither headers nor body, and is a stop all the same; a server
+// that is silent after the handshake is not.
+func TestBigFileStopsInTheFirstRecord(t *testing.T) {
+	port, roots := oneWriteServer(t)
 	flt := dpitest.New(t, fmt.Sprintf("127.0.0.1:%d", port), dpitest.NameByAddress(testHost), dpitest.Silence)
 	p := testProber(int(netip.MustParseAddrPort(flt.Addr()).Port()), roots)
 	p.handshake, p.response = 2*time.Second, time.Second
@@ -188,6 +194,56 @@ func TestBigFileStopsInTheFirstRecord(t *testing.T) {
 				t.Errorf("after %d: %+v", after, r)
 			}
 		}
+	}
+}
+
+// What the server sends in the handshake is not the start of an answer, however long its certificates are.
+func TestBigFileLongHandshakeIsNotAStop(t *testing.T) {
+	srv, roots := tlsServer(t, false)
+	cfg := srv.TLS.Clone()
+	cert := srv.TLS.Certificates[0]
+	for n := 0; n < 10<<10; n += len(cert.Certificate[0]) {
+		cert.Certificate = append(cert.Certificate[:len(cert.Certificate):len(cert.Certificate)], cert.Certificate[0])
+	}
+	cfg.Certificates, cfg.NextProtos = []tls.Certificate{cert}, []string{"http/1.1"}
+	p := testProber(rawServer(t, func(c net.Conn) {
+		tc := tls.Server(c, cfg)
+		if tc.Handshake() == nil {
+			io.Copy(io.Discard, tc)
+		}
+	}), roots)
+	p.handshake, p.response = 2*time.Second, 500*time.Millisecond
+	for _, r := range p.bigFile(context.Background(), bigFile{"OVH", []string{"https://example.com/ok"}}, map[string][]netip.Addr{testHost: loopback}) {
+		if r.Freeze || r.Outcome != outSilence || r.Wire < freezeFrom {
+			t.Errorf("%+v", r)
+		}
+	}
+}
+
+// On a slow line the TLS record with the headers takes longer than the wait for an answer. It is waited for while its
+// bytes come, and when the time for everything runs out before it is whole, that is not a stop.
+func TestBigFileSlowFirstRecord(t *testing.T) {
+	port, roots := oneWriteServer(t)
+	srv, h2roots := tlsServer(t, true)
+	slow := func(upstream string, roots *x509.CertPool, total time.Duration) TLSResult {
+		flt := dpitest.New(t, upstream, dpitest.Never, dpitest.Silence)
+		flt.SetPace(2<<10, 100*time.Millisecond) // 16 KB in 800 ms
+		p := testProber(int(netip.MustParseAddrPort(flt.Addr()).Port()), roots)
+		p.handshake, p.response = 3*time.Second, 500*time.Millisecond
+		at, _ := spotOf(BigResult{Provider: "OVH", URL: "https://example.com/ok", TLS: "1.3"}, map[string][]netip.Addr{testHost: loopback})
+		at.req.Strat, at.req.Limit, at.req.Total = plainStrategy(p), 20<<10, total
+		return p.fetch(context.Background(), at.req)
+	}
+	one := fmt.Sprintf("127.0.0.1:%d", port)
+	if r := slow(one, roots, 4*time.Second); r.Outcome != outOK || r.End != "limit" || r.TTFBMs < 500 {
+		t.Errorf("%+v", r)
+	}
+	if r := slow(one, roots, 100*time.Millisecond); r.Hidden || r.Wire < freezeFrom || r.Outcome != outSilence {
+		t.Errorf("out of time: %+v", r)
+	}
+	// Over HTTP/2 the body is read frame by frame, and none of them may be longer than a record.
+	if r := slow(srv.Listener.Addr().String(), h2roots, 4*time.Second); r.Outcome != outOK || r.End != "limit" {
+		t.Errorf("h2: %+v", r)
 	}
 }
 

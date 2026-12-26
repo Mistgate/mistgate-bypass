@@ -26,7 +26,7 @@ const (
 	// bodyTime is when a transfer that is still coming is let be: the site is slow, and it is alive.
 	bodyTime = 12 * time.Second
 	// answerFrom is how many bytes after the handshake are the start of an answer: more than the session tickets and the
-	// settings of HTTP/2 that a server sends without having been asked.
+	// settings of HTTP/2 that a server sends without having been asked. Headers that can be read are the start as well.
 	answerFrom = 2 << 10
 )
 
@@ -102,10 +102,11 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	// its last byte, so a path that freezes inside the first one hides even the headers, and a slow line can take longer
 	// than quiet to bring one.
 	shaken := raw.heard.Load().bytes
-	read := make(chan error, 1)
-	go func() { read <- readPage(uc, req) }()
+	read, headers := make(chan error, 1), make(chan struct{})
+	go func() { read <- readPage(uc, req, headers) }()
 	look := time.NewTicker(u.quiet / 20)
 	defer look.Stop()
+	answered := false   // its headers have been read
 	var began time.Time // the answer; try is the time it has for that
 	for {
 		select {
@@ -113,11 +114,13 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 			r.full = err == nil
 			r.opened = err == nil || err == io.EOF
 			return r
+		case <-headers:
+			headers, answered = nil, true
 		case <-look.C:
 		}
 		last := raw.heard.Load()
 		if began.IsZero() {
-			if last.bytes-shaken < answerFrom || !try.Stop() {
+			if !answered && last.bytes-shaken < answerFrom || !try.Stop() {
 				continue
 			}
 			began = time.Now()
@@ -132,12 +135,14 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	}
 }
 
-// readPage asks for the page and reads bodyProbe bytes of it: nil when they have come, io.EOF when it was shorter.
-func readPage(uc *utls.UConn, req *http.Request) (err error) {
+// readPage asks for the page and reads bodyProbe bytes of it: nil when they have come, io.EOF when it was shorter. It
+// closes headers when the headers of the answer have come.
+func readPage(uc *utls.UConn, req *http.Request, headers chan<- struct{}) (err error) {
 	var resp *http.Response
 	if uc.ConnectionState().NegotiatedProtocol == "h2" {
 		var cc *http2.ClientConn
-		if cc, err = (&http2.Transport{DisableCompression: true}).NewClientConn(uc); err == nil {
+		// Frames of 16 KB, as a browser takes them: of a longer one nothing can be read before its last byte.
+		if cc, err = (&http2.Transport{DisableCompression: true, MaxReadFrameSize: 16 << 10}).NewClientConn(uc); err == nil {
 			resp, err = cc.RoundTrip(req)
 		}
 	} else {
@@ -150,6 +155,7 @@ func readPage(uc *utls.UConn, req *http.Request) (err error) {
 		return errNoAnswer
 	}
 	defer resp.Body.Close()
+	close(headers)
 	_, err = io.CopyN(io.Discard, resp.Body, bodyProbe)
 	return err
 }

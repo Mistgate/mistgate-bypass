@@ -2,6 +2,7 @@ package flow
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"testing"
 	"time"
@@ -136,6 +137,47 @@ func TestCheckSlowSiteIsAlive(t *testing.T) {
 				t.Errorf("found %+v", got)
 			}
 		})
+	}
+}
+
+// Headers are the start of an answer however short they are; the tickets and settings a server sends by itself are not.
+func TestCheckWhereAnAnswerBegins(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		headers bool          // they come at once
+		body    time.Duration // when the rest comes
+		want    string
+	}{
+		{"headers and then silence", true, 10 * time.Second, OutStalls},
+		{"silence", false, 10 * time.Second, OutExhausted},
+		{"a body later than Try", true, 1500 * time.Millisecond, OutSelf},
+	} {
+		for _, h2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s h2=%v", c.name, h2), func(t *testing.T) {
+				e, p := newStall(t, dpitest.Never, dpitest.Silence, 0, h2, "https://example.com/")
+				p.Try = time.Second
+				if c.want == OutSelf {
+					p.quiet = 3 * time.Second
+				}
+				e.onReq = func(w http.ResponseWriter, r *http.Request) {
+					if r.Host != stallName {
+						return
+					}
+					if c.headers {
+						w.WriteHeader(200)
+						w.(http.Flusher).Flush()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(c.body):
+					}
+				}
+				got := e.f.Check(ctx, []Target{stallSite}, p)
+				if len(got) != 1 || got[0].Outcome != c.want {
+					t.Errorf("found %+v, want %s", got, c.want)
+				}
+			})
+		}
 	}
 }
 

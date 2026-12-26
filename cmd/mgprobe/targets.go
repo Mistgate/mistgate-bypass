@@ -126,6 +126,9 @@ const (
 	freezeLimit = 256 << 10
 	freezeIdle  = 8 * time.Second
 	freezeTotal = 20 * time.Second
+	// answerFrom is how many bytes after the handshake are the start of an answer: more than the session tickets and the
+	// settings of HTTP/2 that a server sends without having been asked.
+	answerFrom = 2 << 10
 	// A transfer that stops for good between these sizes shows the stall that sets in after about 16 KB.
 	freezeFrom = 8 << 10
 	freezeTo   = 40 << 10
