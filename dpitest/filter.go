@@ -260,7 +260,7 @@ func start(t testing.TB, ln net.Listener, upstream string, pred Predicate, act A
 		}
 		f.mu.Unlock()
 		f.wg.Wait()
-		for e, n := range f.refused { // not a failure in itself: whoever lost the connection says so
+		for e, n := range f.refused { // not a failure in itself: the test may not have needed that connection
 			t.Logf("dpitest: accept, %d times: %s", n, e)
 		}
 		for _, e := range f.errs {
@@ -319,8 +319,9 @@ func (f *Filter) fail(format string, a ...any) {
 	f.mu.Unlock()
 }
 
-// accept takes connections until the listener is closed. Any other error is about one connection, which the system has
-// lost on the way: Windows does that now and then. The ones after it must not be left waiting for an answer.
+// accept takes connections until the listener is closed. After any other error it goes on: the connections that come
+// later must not be left waiting for an answer. (Go itself asks again when a client has gone before it was accepted;
+// what comes here is something else, and the log of the test says what.)
 func (f *Filter) accept() {
 	defer f.wg.Done()
 	for {

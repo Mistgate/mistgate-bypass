@@ -61,12 +61,13 @@ func TestAcceptGoesOnAfterAnError(t *testing.T) {
 // A listener that always fails is asked again after a pause, and does not hold up the end of the test.
 func TestAcceptPausesBetweenErrors(t *testing.T) {
 	ln := faultyListener(t, -1)
+	began := time.Now()
 	t.Run("filter", func(t *testing.T) {
 		start(t, ln, "", Never, Silence)
 		time.Sleep(20 * acceptPause)
 	})
-	if n := ln.calls.Load(); n < 2 || n > 25 {
-		t.Errorf("Accept was called %d times in 20 pauses", n)
+	if n, most := ln.calls.Load(), int64(time.Since(began)/acceptPause)+1; n < 2 || n > most {
+		t.Errorf("Accept was called %d times, want 2 to %d", n, most)
 	}
 }
 
