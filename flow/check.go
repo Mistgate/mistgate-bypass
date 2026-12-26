@@ -86,7 +86,8 @@ var lineChecks = []string{
 //
 // A page is open when 64 KiB of it have come, or the whole of a shorter one. OutStalls is only said on a line that is
 // known to carry a large answer: another target that opens as it is, or one of a few well-known pages
-// (lineChecks, asked as they are), has brought its 64 KiB. Without that the target is left out. Targets that freeze are worked on after all the others, so that a Budget they use up
+// (lineChecks, asked as they are), has brought its 64 KiB. Without that the target is left out. Targets that freeze are
+// worked on after all the others, so that a Budget they use up
 // leaves out only them. A target whose page is short opens on a path that stalls: nothing here can tell.
 //
 // When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the

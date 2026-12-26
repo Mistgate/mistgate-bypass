@@ -34,7 +34,7 @@ func newStall(t *testing.T, pred dpitest.Predicate, act dpitest.Action, n int, h
 // The freeze is told from an open page wherever it sets in, it is not a win, and what real connections have taught
 // about the site stays as it was.
 func TestCheckStalls(t *testing.T) {
-	for _, kib := range []int{16, 25, 34} {
+	for _, kib := range []int{5, 16, 25, 34} { // 5: inside the first TLS record, before the headers can be read
 		for _, h2 := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d KiB h2=%v", kib, h2), func(t *testing.T) {
 				e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, kib<<10, h2, "https://example.com/")
@@ -136,6 +136,18 @@ func TestCheckSlowSiteIsAlive(t *testing.T) {
 				t.Errorf("found %+v", got)
 			}
 		})
+	}
+}
+
+// A server that ends the connection without an answer has not opened the page.
+func TestCheckHangUpIsNotAShortPage(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		e, p := newStall(t, dpitest.Never, dpitest.Silence, 0, h2)
+		e.page = -1
+		got := e.f.Check(ctx, []Target{stallSite}, p)
+		if len(got) != 1 || got[0].Outcome != OutExhausted {
+			t.Errorf("h2=%v: found %+v", h2, got)
+		}
 	}
 }
 

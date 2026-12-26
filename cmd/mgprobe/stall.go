@@ -33,7 +33,7 @@ type StallTry struct {
 	Strategy string   `json:"strategy"`
 	Good     int      `json:"good"`  // whole downloads
 	Tries    int      `json:"tries"` // of so many that were made
-	Bytes    []int64  `json:"bytes"` // of the file that came, by try
+	Bytes    []int64  `json:"bytes"` // the connection brought, the handshake among them, by try
 	Ends     []string `json:"ends"`  // why each try ended: limit is a whole download
 }
 
@@ -86,7 +86,7 @@ func (p *prober) stallTry(ctx context.Context, at stallSpot, s dpi.Strategy, t *
 		end = outOther
 	}
 	t.Tries++
-	t.Bytes, t.Ends = append(t.Bytes, r.Bytes), append(t.Ends, end)
+	t.Bytes, t.Ends = append(t.Bytes, r.Wire), append(t.Ends, end)
 	if end == "limit" { // a line too slow for that fails the control too
 		t.Good++
 	}

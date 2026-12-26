@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -46,7 +50,7 @@ func TestStalls(t *testing.T) {
 				t.Errorf("%s: %d of %d, want %d of 3", r.Strategy, r.Good, r.Tries, good)
 			}
 			for k, n := range r.Bytes {
-				if good == 0 && (n < 8<<10 || n > 20<<10 || r.Ends[k] != "idle-timeout") || good > 0 && (n != stallLimit || r.Ends[k] != "limit") {
+				if good == 0 && (n != 20<<10 || r.Ends[k] != "idle-timeout") || good > 0 && (n < stallLimit || r.Ends[k] != "limit") {
 					t.Errorf("%s: %d bytes, %s", r.Strategy, n, r.Ends[k])
 				}
 			}
@@ -107,6 +111,20 @@ func TestStalls(t *testing.T) {
 			t.Errorf("slow %+v, short %+v", slow, short)
 		}
 	})
+	t.Run("one record takes longer than the silence", func(t *testing.T) {
+		for _, h2 := range []bool{false, true} {
+			srv, roots := tlsServer(t, h2)
+			flt := dpitest.New(t, srv.Listener.Addr().String(), dpitest.Never, dpitest.Silence)
+			flt.SetPace(2<<10, 50*time.Millisecond) // 16 KB in 400 ms, 64 in 1.6 s
+			p := testProber(int(netip.MustParseAddrPort(flt.Addr()).Port()), roots)
+			p.handshake, p.response, p.stallIdle = 3*time.Second, 3*time.Second, 250*time.Millisecond
+			at, _ := spotOf(BigResult{Provider: "OVH", URL: "https://example.com/ok", TLS: "1.3"}, map[string][]netip.Addr{testHost: loopback})
+			var slow StallTry
+			if p.stallTry(context.Background(), at, plainStrategy(p), &slow); slow.Good != 1 {
+				t.Errorf("h2=%v: %+v", h2, slow)
+			}
+		}
+	})
 	t.Run("out of time", func(t *testing.T) {
 		p, big, addrs := stallStand(t, dpitest.NameByAddress("cut.example.com"))
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
@@ -134,7 +152,7 @@ func TestStallAsksForLittle(t *testing.T) {
 	p := testProber(portOf(srv.Listener.Addr()), testRoots(srv))
 	at, ok := spotOf(BigResult{Provider: "OVH", URL: "https://example.com/ok", TLS: "1.2"}, map[string][]netip.Addr{testHost: loopback})
 	var row StallTry
-	if !ok || !p.stallTry(context.Background(), at, plainStrategy(p), &row) || row.Good != 1 || row.Bytes[0] != stallLimit || asked.Load() != "bytes=0-65535" {
+	if !ok || !p.stallTry(context.Background(), at, plainStrategy(p), &row) || row.Good != 1 || row.Bytes[0] < stallLimit || asked.Load() != "bytes=0-65535" {
 		t.Errorf("%v %+v, asked for %v", ok, row, asked.Load())
 	}
 
@@ -142,6 +160,34 @@ func TestStallAsksForLittle(t *testing.T) {
 	voidAfter(rep, 0)
 	if rep.Stall.Control != nil || rep.Stall.Tries != nil {
 		t.Errorf("after an interruption: %+v", rep.Stall)
+	}
+}
+
+// A download that stops inside the first TLS record shows neither headers nor body, and is a stop all the same; a server
+// that is silent after the handshake is not.
+func TestBigFileStopsInTheFirstRecord(t *testing.T) {
+	srv, roots := tlsServer(t, false)
+	cfg := srv.TLS.Clone()
+	cfg.DynamicRecordSizingDisabled, cfg.NextProtos = true, []string{"http/1.1"}
+	port := rawServer(t, func(c net.Conn) {
+		tc := tls.Server(c, cfg)
+		if tc.Handshake() != nil {
+			return
+		}
+		tc.Read(make([]byte, 4<<10))
+		tc.Write(append([]byte("HTTP/1.1 200 OK\r\nContent-Length: 307200\r\n\r\n"), make([]byte, 300<<10)...))
+		io.Copy(io.Discard, tc)
+	})
+	flt := dpitest.New(t, fmt.Sprintf("127.0.0.1:%d", port), dpitest.NameByAddress(testHost), dpitest.Silence)
+	p := testProber(int(netip.MustParseAddrPort(flt.Addr()).Port()), roots)
+	p.handshake, p.response = 2*time.Second, time.Second
+	for after, frozen := range map[int]bool{12 << 10: true, 3 << 10: false} {
+		flt.SetAfter(after)
+		for _, r := range p.bigFile(context.Background(), bigFile{"OVH", []string{"https://example.com/ok"}}, map[string][]netip.Addr{testHost: loopback}) {
+			if r.Freeze != frozen || frozen && (r.Outcome != outOK || r.came() != int64(after)) || !frozen && r.Outcome != outSilence {
+				t.Errorf("after %d: %+v", after, r)
+			}
+		}
 	}
 }
 

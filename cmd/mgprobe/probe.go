@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mistgate/mistgate-bypass/dpi"
@@ -156,6 +155,7 @@ type TLSResult struct {
 	AtMs      int64  `json:"at_ms"`                // start of the connection, from the start of the run
 	ConnectMs int64  `json:"connect_ms,omitempty"` // the TCP connect
 	Again     bool   `json:"again,omitempty"`      // the ordinary connection repeated between strategies
+	Wire      int64  `json:"-"`                    // bytes the socket has brought, the handshake among them
 	Inspector string `json:"inspector,omitempty"`  // the certificate came from this antivirus or filter
 }
 
@@ -210,6 +210,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 		first = &waitFirst{Conn: conn, tcp: conn, s: q.Strat, wait: q.Wait}
 	}
 	raw := &heardConn{Conn: first}
+	defer func() { r.Wire = raw.bytes() }()
 	uc, err := q.Face.handshake(ctx, raw, q.Host, p.roots)
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
@@ -258,16 +259,12 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	got := time.Now()
 	r.Outcome, r.Status, r.TTFBMs = outOK, resp.StatusCode, got.Sub(sent).Milliseconds()
 
-	// Read with a deadline that moves: Idle after every chunk, but never past Total from the headers.
+	// Read with a deadline that moves: Idle after whatever the socket brings, but never past Total from the headers.
 	end := got.Add(q.Total)
+	raw.wait(got, q.Idle, end)
 	buf := make([]byte, 32<<10)
 	var n int64
 	for n < q.Limit {
-		d := time.Now().Add(q.Idle)
-		if d.After(end) {
-			d = end
-		}
-		_ = conn.SetDeadline(d)
 		k, err := resp.Body.Read(buf[:min(int64(len(buf)), q.Limit-n)])
 		n += int64(k)
 		if q.Body != nil {
@@ -280,7 +277,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 		if err != nil {
 			r.End, _ = classify(err)
 			// http2 hides the deadline error inside its own, so the clock is asked too
-			if r.End == outSilence || !time.Now().Before(d.Add(-time.Millisecond)) {
+			if r.End == outSilence || !time.Now().Before(raw.until().Add(-time.Millisecond)) {
 				r.End = "idle-timeout"
 				if time.Since(raw.last()) < q.Idle/2 {
 					r.End = "timeout" // data was still coming when the time for the body ran out
@@ -308,23 +305,59 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 // together with the error that ended the wait for more, and a TLS record is not in it before its last byte.
 type heardConn struct {
 	net.Conn
-	at atomic.Pointer[time.Time]
+	mu   sync.Mutex
+	n    int64
+	at   time.Time
+	idle time.Duration // once wait has been called: the silence that ends the reading
+	end  time.Time     // and its end in any case
+	dead time.Time     // the deadline in force
+}
+
+// wait starts the reading of the body: from now on every byte that comes moves the deadline.
+func (c *heardConn) wait(now time.Time, idle time.Duration, end time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.idle, c.end = idle, end
+	c.move(now)
+}
+
+func (c *heardConn) move(now time.Time) {
+	if c.dead = now.Add(c.idle); c.dead.After(c.end) {
+		c.dead = c.end
+	}
+	_ = c.SetDeadline(c.dead)
+}
+
+func (c *heardConn) until() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dead
 }
 
 func (c *heardConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
-		now := time.Now()
-		c.at.Store(&now)
+		c.mu.Lock()
+		c.n += int64(n)
+		c.at = time.Now()
+		if !c.end.IsZero() {
+			c.move(c.at)
+		}
+		c.mu.Unlock()
 	}
 	return n, err
 }
 
-func (c *heardConn) last() (t time.Time) {
-	if p := c.at.Load(); p != nil {
-		t = *p
-	}
-	return t
+func (c *heardConn) bytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+func (c *heardConn) last() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
 }
 
 func tlsName(v uint16) string {

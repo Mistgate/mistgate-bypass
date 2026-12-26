@@ -61,7 +61,7 @@ type chk struct {
 	dialWait time.Duration                      // how long a Dial takes
 	inReq    int                                // requests the server is answering now
 	maxReq   int                                // the most there have been at once
-	page     int                                // bytes of the page; 0: 4096
+	page     int                                // bytes of the page; 0: 4096; less: the server hangs up without an answer
 	reqPause time.Duration                      // how long the server holds a request: connections stay open for that long
 }
 
@@ -77,6 +77,9 @@ func newChk(t *testing.T, pred dpitest.Predicate, act dpitest.Action, quick []in
 		pause, page := e.reqPause, e.page
 		e.mu.Unlock()
 		time.Sleep(pause)
+		if page < 0 {
+			panic(http.ErrAbortHandler)
+		}
 		if page == 0 {
 			page = 4096
 		}
@@ -87,6 +90,7 @@ func newChk(t *testing.T, pred dpitest.Predicate, act dpitest.Action, quick []in
 	}))
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // a probe that loses leaves a handshake half done
 	srv.EnableHTTP2 = h2
+	srv.TLS = &tls.Config{DynamicRecordSizingDisabled: true} // records of 16 KB, as most servers send them
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	e.roots.AddCert(srv.Certificate())

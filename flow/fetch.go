@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +25,9 @@ const (
 	bodyQuiet = 6 * time.Second
 	// bodyTime is when a transfer that is still coming is let be: the site is slow, and it is alive.
 	bodyTime = 12 * time.Second
+	// answerFrom is how many bytes after the handshake are the start of an answer: more than the session tickets and the
+	// settings of HTTP/2 that a server sends without having been asked.
+	answerFrom = 2 << 10
 )
 
 // fetched is what one fetch has found.
@@ -40,7 +44,7 @@ type fetcher struct {
 	dial  func(ctx context.Context, to netip.AddrPort) (*net.TCPConn, error)
 	roots *x509.CertPool
 	port  uint16
-	try   time.Duration // up to the headers of the answer
+	try   time.Duration // up to the start of the answer
 	quiet time.Duration // bodyQuiet
 	body  time.Duration // bodyTime
 	sem   chan struct{} // one token per open connection
@@ -93,6 +97,43 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Encoding", "identity")
+
+	// What has come is measured on the socket and not on the answer: a TLS record of 16 KB is not in the answer before
+	// its last byte, so a path that freezes inside the first one hides even the headers, and a slow line can take longer
+	// than quiet to bring one.
+	shaken := raw.heard.Load().bytes
+	read := make(chan error, 1)
+	go func() { read <- readPage(uc, req) }()
+	look := time.NewTicker(u.quiet / 20)
+	defer look.Stop()
+	var began time.Time // the answer; try is the time it has for that
+	for {
+		select {
+		case err := <-read: // the end of ctx closes the connection and comes here as an error
+			r.full = err == nil
+			r.opened = err == nil || err == io.EOF
+			return r
+		case <-look.C:
+		}
+		last := raw.heard.Load()
+		if began.IsZero() {
+			if last.bytes-shaken < answerFrom || !try.Stop() {
+				continue
+			}
+			began = time.Now()
+		}
+		r.stalled = time.Since(last.at) >= u.quiet
+		r.opened = !r.stalled && last.at.After(began.Add(u.body)) // slow, and still coming
+		if r.stalled || r.opened {
+			conn.Close()
+			<-read
+			return r
+		}
+	}
+}
+
+// readPage asks for the page and reads bodyProbe bytes of it: nil when they have come, io.EOF when it was shorter.
+func readPage(uc *utls.UConn, req *http.Request) (err error) {
 	var resp *http.Response
 	if uc.ConnectionState().NegotiatedProtocol == "h2" {
 		var cc *http2.ClientConn
@@ -106,42 +147,15 @@ func (u *fetcher) fetch(ctx context.Context, host, path string, addrs []netip.Ad
 		}
 	}
 	if err != nil {
-		return r
+		return errNoAnswer
 	}
 	defer resp.Body.Close()
-	if !try.Stop() {
-		return r // the headers came as the time for them ran out, and the connection is closed
-	}
-
-	// Silence is measured on the socket and not on the body: a slow line can take longer than quiet to bring one TLS
-	// record, and nothing of the record is in the body before its last byte.
-	began := time.Now()
-	raw.heard.Store(&began)
-	read := make(chan error, 1)
-	go func() {
-		_, err := io.CopyN(io.Discard, resp.Body, bodyProbe)
-		read <- err
-	}()
-	look := time.NewTicker(u.quiet / 20)
-	defer look.Stop()
-	for {
-		select {
-		case err := <-read: // the end of ctx closes the connection and comes here as an error
-			r.full = err == nil
-			r.opened = err == nil || err == io.EOF
-			return r
-		case <-look.C:
-		}
-		last := *raw.heard.Load()
-		r.stalled = time.Since(last) >= u.quiet
-		r.opened = !r.stalled && last.After(began.Add(u.body)) // slow, and still coming
-		if r.stalled || r.opened {
-			conn.Close()
-			<-read
-			return r
-		}
-	}
+	_, err = io.CopyN(io.Discard, resp.Body, bodyProbe)
+	return err
 }
+
+// errNoAnswer stands for whatever ended the wait for the headers: an io.EOF there is not the end of a page.
+var errNoAnswer = errors.New("no answer")
 
 // firstSend sends the first Write (for crypto/tls, the ClientHello) as the strategy says, through Flows.send, so that
 // Config.OnSend hears of it as of any connection of the ladder. The rest goes as it is. It embeds the interface and not
@@ -153,14 +167,23 @@ type firstSend struct {
 	s    dpi.Strategy
 	done bool
 
-	heard atomic.Pointer[time.Time] // when the server last sent anything
+	heard atomic.Pointer[heard]
+}
+
+// heard is what a connection has brought: how much, and when the last of it.
+type heard struct {
+	bytes int64
+	at    time.Time
 }
 
 func (w *firstSend) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
-		now := time.Now()
-		w.heard.Store(&now)
+		var was heard // one goroutine reads at a time
+		if h := w.heard.Load(); h != nil {
+			was = *h
+		}
+		w.heard.Store(&heard{was.bytes + int64(n), time.Now()})
 	}
 	return n, err
 }

@@ -323,7 +323,7 @@ func bigLines(big []BigResult) []string {
 		if r.Outcome != outOK {
 			return outcomeCode[r.Outcome] + " " + r.Detail
 		}
-		s := fmt.Sprintf("%d КБ, %s", r.Bytes>>10, r.End)
+		s := fmt.Sprintf("%d КБ, %s", r.came()>>10, r.End)
 		if r.Freeze {
 			s += " FREEZE-16K"
 		}
@@ -351,7 +351,7 @@ func bigLines(big []BigResult) []string {
 			froze = append(froze, p)
 			for _, r := range []BigResult{a, b} {
 				if r.Freeze {
-					stops = append(stops, r.Bytes>>10)
+					stops = append(stops, r.came()>>10)
 					break
 				}
 			}
