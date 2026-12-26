@@ -21,7 +21,7 @@ type faulty struct {
 
 func (l *faulty) Accept() (net.Conn, error) {
 	if n := l.calls.Add(1); l.fail < 0 || n <= l.fail {
-		return nil, errors.New("the connection was lost")
+		return nil, errors.New("no more sockets")
 	}
 	return l.Listener.Accept()
 }
@@ -43,7 +43,7 @@ func faultyListener(t *testing.T, fail int64) *faulty {
 	return &faulty{Listener: ln, fail: fail}
 }
 
-// One connection that is lost before it is accepted does not take the others with it, and the reason is in the log.
+// An error of Accept does not take the later connections with it, and the reason is in the log.
 func TestAcceptGoesOnAfterAnError(t *testing.T) {
 	var j journal
 	t.Run("filter", func(t *testing.T) {
@@ -53,7 +53,7 @@ func TestAcceptGoesOnAfterAnError(t *testing.T) {
 			t.Errorf("after the errors: %s, %v", got, err)
 		}
 	})
-	if len(j.lines) != 1 || !strings.Contains(j.lines[0], "2 times: the connection was lost") {
+	if len(j.lines) != 1 || !strings.Contains(j.lines[0], "2 times: no more sockets") {
 		t.Errorf("the log: %q", j.lines)
 	}
 }
