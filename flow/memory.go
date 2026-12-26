@@ -941,7 +941,8 @@ func (m *Memory) begin() (*netMem, time.Time) {
 // a strategy that freezes, but the check has not tried that one alone, so a strategy that won meanwhile is left.
 //
 // short: the check read only the start of the page. Then nothing takes a strategy away, however old it is: it may be there
-// because the download froze, which the start does not show. When it no longer opens the page, the ladder finds another.
+// because the download froze, which the start does not show. When it meets silence, the ladder finds another. When it
+// freezes, only a check that reads the page does: the ladder calls a connection open at its first bytes.
 func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze, short bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -958,9 +959,9 @@ func (m *Memory) learn(nm *netMem, t target, s int, since time.Time, froze, shor
 			return
 		}
 		m.setPart(nm, t.part, s, now)
-		// A record of the name, where it has one, goes before that of the part (hint), so what it says would
-		// win: "as it is", or a strategy from before the check. One that won meanwhile has returned above.
-		if n := m.lookup(nm, t); froze && n != nil {
+		// A record of the name, where it has one, goes before that of the part (hint), so what it says would win over the
+		// strategy that brought the page: "as it is", or one from before the check. One that won meanwhile has returned above.
+		if n := m.lookup(nm, t); s > 1 && !short && n != nil {
 			n.strategy, n.at, n.fails = s, now, 0
 		}
 		return
