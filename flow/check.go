@@ -85,15 +85,15 @@ var lineChecks = []string{
 // or OutStalls when both ordinary connections began to bring the page and froze.
 //
 // A page is open when 64 KiB of it have come, or the whole of a shorter one. OutStalls is only said on a line that is
-// known to carry a large answer: another target, or one of a few well-known pages, has brought its 64 KiB. Without
-// that the target is left out. Targets that freeze are worked on after all the others, so that a Budget they use up
+// known to carry a large answer: another target that opens as it is, or one of a few well-known pages
+// (lineChecks, asked as they are), has brought its 64 KiB. Without that the target is left out. Targets that freeze are worked on after all the others, so that a Budget they use up
 // leaves out only them. A target whose page is short opens on a path that stalls: nothing here can tell.
 //
 // When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the
 // world, they are fetched: if the country's opens and no other connects, the network allows only what is listed and
 // every target is OutAllowlist.
 //
-// It makes real connections to the names of the targets, and when one has frozen to lineChecks, with a ClientHello cut as the strategies say: it is for a
+// It makes real connections to the names of the targets with a ClientHello cut as the strategies say: it is for a
 // person who has asked for it, and for a network that is new. Progress hears of the targets that closed after all
 // the others have ended, because a closed target is not known to be closed or allowed-only before that.
 func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {

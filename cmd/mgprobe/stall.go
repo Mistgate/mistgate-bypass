@@ -15,8 +15,8 @@ import (
 
 // Does a strategy help a download that stops after its first kilobytes? The hosting check finds the providers where the
 // ordinary connection stops; here each of them is asked again, as it is and with the strategies, in rounds, so that all
-// of them see the same minutes of the network. Between rounds a provider that has given its whole file is asked again
-// as it is: while that works, a silence is the path's doing and not the line's.
+// of them see the same minutes of the network. After a round a provider that has given its whole file is asked again
+// as it is, until it too is settled: when that works, a silence is the path's doing and not the line's.
 
 const (
 	stallTries = 5 // of one strategy at most
