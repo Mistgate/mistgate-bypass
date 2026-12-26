@@ -633,8 +633,8 @@ func TestCheckLeavesWhatARealConnectionConfirmed(t *testing.T) {
 	})
 }
 
-// 13. A check that is cut short has not found out whether a closed target is closed or allowed-only: it says nothing
-// of it, to Progress or in the result.
+// 13. A check that is cut short with nothing but closed targets has not found out whether they are closed or
+// allowed-only: it says nothing of them, to Progress or in the result.
 func TestCheckCutShortSaysNothingOfClosedTargets(t *testing.T) {
 	e := newChk(t, dpitest.NameByAddress("example.com"), dpitest.Silence, []int{3, 4, 2, 5}, false)
 	e.closed[addrClosed] = true
