@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -255,7 +256,7 @@ func (p *prober) fetch(ctx context.Context, q fetchReq) (r TLSResult) {
 	}
 	if err != nil {
 		r.Outcome, r.Detail = classify(err)
-		if r.Outcome == outOther && time.Since(sent) >= p.response*9/10 { // http2 hides the deadline error inside its own
+		if r.Outcome == outOther && raw.timedOut() { // http2 hides the deadline error inside its own
 			r.Outcome = outSilence
 		}
 		r.Detail = "after handshake: " + r.Detail
@@ -318,6 +319,7 @@ type heardConn struct {
 	mu   sync.Mutex
 	n    int64
 	at   time.Time
+	err  error         // what ended the reading
 	idle time.Duration // once wait has been called: the silence that ends the reading
 	end  time.Time     // and its end in any case
 	dead time.Time     // the deadline in force
@@ -355,7 +357,19 @@ func (c *heardConn) Read(b []byte) (int, error) {
 		}
 		c.mu.Unlock()
 	}
+	if err != nil {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+	}
 	return n, err
+}
+
+// timedOut says the reading ended by the deadline, and not because the other side or the path broke the connection.
+func (c *heardConn) timedOut() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return errors.Is(c.err, os.ErrDeadlineExceeded)
 }
 
 func (c *heardConn) bytes() int64 {

@@ -220,6 +220,30 @@ func TestBigFileLongHandshakeIsNotAStop(t *testing.T) {
 	}
 }
 
+// A connection that is reset inside the first record, however late, was not left silent. After a GOAWAY http2 gives an
+// error of its own in place of the reset.
+func TestBigFileLateResetIsNotAStop(t *testing.T) {
+	srv, roots := tlsServer(t, true)
+	const response = 2 * time.Second
+	p := testProber(rawServer(t, func(c net.Conn) {
+		defer c.Close()
+		tc := tls.Server(c, srv.TLS.Clone())
+		if tc.Handshake() != nil {
+			return
+		}
+		tc.Write([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 8, 7, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 0}) // SETTINGS, GOAWAY
+		c.Write(append([]byte{23, 3, 3, 0x40, 0}, make([]byte, 12<<10)...))                                        // the start of a record of 16 KB
+		time.Sleep(response * 95 / 100)
+		c.(*net.TCPConn).SetLinger(0)
+	}), roots)
+	p.handshake, p.response = 2*time.Second, response
+	for _, r := range p.bigFile(context.Background(), bigFile{"OVH", []string{"https://example.com/ok"}}, map[string][]netip.Addr{testHost: loopback}) {
+		if r.Freeze || r.Outcome == outOK || r.Outcome == outSilence || r.Wire < 12<<10 {
+			t.Errorf("%+v", r)
+		}
+	}
+}
+
 // On a slow line the TLS record with the headers takes longer than the wait for an answer. It is waited for while its
 // bytes come, and when the time for everything runs out before it is whole, that is not a stop.
 func TestBigFileSlowFirstRecord(t *testing.T) {
