@@ -78,6 +78,35 @@ func TestStalls(t *testing.T) {
 			t.Errorf("%+v %q", rep, l)
 		}
 	})
+	t.Run("the control loses one", func(t *testing.T) { // it is asked on until it is settled, though the strategies are
+		cut, whole := dpitest.NameByAddress("cut.example.com"), dpitest.NameByAddress("whole.example.com")
+		var asked atomic.Int64
+		p, big, addrs := stallStand(t, func(f dpitest.Flight) bool { return cut(f) || whole(f) && asked.Add(1) == 1 })
+		rep := p.stalls(context.Background(), big, addrs)
+		if rep.Control.Good != 3 || rep.Control.Tries != 4 || rep.Tries[0].Tries != 3 {
+			t.Errorf("control %+v, plain %+v", rep.Control, rep.Tries[0])
+		}
+		if l := stallLines(rep); strings.Contains(l[0], "вывода нет") {
+			t.Errorf("%q", l)
+		}
+	})
+	t.Run("a part of the file is not the file", func(t *testing.T) {
+		srv, roots := tlsServer(t, false)
+		flt := dpitest.New(t, srv.Listener.Addr().String(), dpitest.Never, dpitest.Silence)
+		flt.SetPace(1<<10, 100*time.Millisecond)
+		p := testProber(int(netip.MustParseAddrPort(flt.Addr()).Port()), roots)
+		p.handshake, p.response = 3*time.Second, 3*time.Second
+		at, _ := spotOf(BigResult{Provider: "OVH", URL: "https://example.com/ok", TLS: "1.3"}, map[string][]netip.Addr{testHost: loopback})
+		at.req.Total = time.Second
+		var slow, short StallTry
+		p.stallTry(context.Background(), at, plainStrategy(p), &slow)
+		flt.SetPace(0, 0)
+		at.req.Path = "/pong"
+		p.stallTry(context.Background(), at, plainStrategy(p), &short)
+		if slow.Good != 0 || slow.Tries != 1 || slow.Ends[0] != "timeout" || short.Good != 0 || short.Tries != 1 || short.Ends[0] != "eof" {
+			t.Errorf("slow %+v, short %+v", slow, short)
+		}
+	})
 	t.Run("out of time", func(t *testing.T) {
 		p, big, addrs := stallStand(t, dpitest.NameByAddress("cut.example.com"))
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
@@ -88,7 +117,7 @@ func TestStalls(t *testing.T) {
 				t.Errorf("settled: %+v", r)
 			}
 		}
-		if slices.ContainsFunc(stallLines(rep), func(s string) bool { return !strings.Contains(s, "вывода нет") }) {
+		if slices.ContainsFunc(stallLines(rep), func(s string) bool { return !strings.Contains(s, "не хватило времени") }) {
 			t.Errorf("%q", stallLines(rep))
 		}
 	})

@@ -87,7 +87,7 @@ func (p *prober) stallTry(ctx context.Context, at stallSpot, s dpi.Strategy, t *
 	}
 	t.Tries++
 	t.Bytes, t.Ends = append(t.Bytes, r.Bytes), append(t.Ends, end)
-	if end == "limit" || end == "eof" || end == "timeout" { // timeout: slow, and still coming
+	if end == "limit" { // a line too slow for that fails the control too
 		t.Good++
 	}
 	return true
@@ -163,9 +163,11 @@ func (p *prober) stalls(ctx context.Context, big []BigResult, addrs map[string][
 		if over(ctx) {
 			break
 		}
-		p.stallTry(ctx, *control, p.ladder[0], rep.Control)
+		if !rep.Control.settled() {
+			p.stallTry(ctx, *control, p.ladder[0], rep.Control)
+		}
 		p.logf("stall", "Обрыв загрузки: круг %d из %d", round+1, stallTries)
-		if !slices.ContainsFunc(rows, func(r []StallTry) bool {
+		if rep.Control.settled() && !slices.ContainsFunc(rows, func(r []StallTry) bool {
 			return !r[0].helps() && slices.ContainsFunc(r, func(t StallTry) bool { return !t.settled() })
 		}) {
 			break
@@ -180,12 +182,14 @@ func (p *prober) stalls(ctx context.Context, big []BigResult, addrs map[string][
 // stallLines is what the experiment says, a line for each provider.
 func stallLines(rep StallReport) []string {
 	switch {
-	case rep.Frozen == 0:
-		return []string{"Помощь от обрыва загрузки: не проверялась, обрыва после первых килобайт не было."}
 	case rep.Cut:
 		return []string{"Помощь от обрыва загрузки: не проверена, проверка прервалась."}
+	case rep.Frozen == 0:
+		return []string{"Помощь от обрыва загрузки: не проверялась, датацентров с обрывом не найдено."}
 	case rep.Control == nil:
-		return []string{"Помощь от обрыва загрузки: не проверена, ни один датацентр не отдал файл без обрыва, сравнить не с чем."}
+		return []string{"Помощь от обрыва загрузки: не проверена, не нашлось датацентра, с которого файл скачался нормально, сравнить не с чем."}
+	case !rep.Control.settled():
+		return []string{"Помощь от обрыва загрузки: вывода нет, не хватило времени."}
 	case !rep.Control.helps():
 		return []string{fmt.Sprintf("Помощь от обрыва загрузки: вывода нет, контрольная загрузка (%s) прошла %d из %d раз.",
 			rep.Control.Provider, rep.Control.Good, rep.Control.Tries)}

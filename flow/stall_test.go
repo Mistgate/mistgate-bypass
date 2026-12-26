@@ -54,7 +54,7 @@ func TestCheckStalls(t *testing.T) {
 
 // A strategy that brings the whole page past the freeze is a win like any other, and one that freezes too is not.
 func TestCheckFindsAWayPastAStall(t *testing.T) {
-	e, p := newStall(t, dpitest.NameInOneRecord(dpitest.OutOfBand, stallName), dpitest.Silence, 16<<10, false)
+	e, p := newStall(t, dpitest.NameInOneRecord(dpitest.OutOfBand, stallName), dpitest.Silence, 16<<10, false, "https://example.com/")
 	got := e.f.Check(ctx, []Target{stallSite}, p)
 	if len(got) != 1 || got[0].Outcome != OutBypass || got[0].Strategy != 2 {
 		t.Fatalf("found %+v", got)
@@ -87,15 +87,32 @@ func TestCheckStallNeedsAControl(t *testing.T) {
 	})
 	t.Run("another target has come whole", func(t *testing.T) {
 		e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false)
-		got := e.f.Check(ctx, []Target{{Site: "example.com"}, stallSite}, p)
-		var outs []string
-		for _, f := range got {
-			outs = append(outs, f.Outcome)
-		}
-		if !slices.Equal(outs, []string{OutSelf, OutStalls}) {
-			t.Errorf("found %v", outs)
+		for _, ts := range [][]Target{{{Site: "example.com"}, stallSite}, {stallSite, stallSite, {Site: "example.com"}}} { // in any order
+			var outs []string
+			for _, f := range e.f.Check(ctx, ts, p) {
+				outs = append(outs, f.Outcome)
+			}
+			if len(outs) != len(ts) || slices.Index(outs, OutSelf) != slices.Index(ts, Target{Site: "example.com"}) || slices.Contains(outs, OutExhausted) {
+				t.Errorf("%v: found %v", ts, outs)
+			}
 		}
 	})
+	t.Run("no strategy is tried without one", func(t *testing.T) {
+		e, p := newStall(t, dpitest.NameByAddress("example.com"), dpitest.Silence, 16<<10, false, "https://example.com/")
+		if got := e.f.Check(ctx, []Target{stallSite}, p); len(got) != 0 || e.flt.Accepted() != 3 { // twice as it is, and the control
+			t.Errorf("found %+v, %d connections", got, e.flt.Accepted())
+		}
+	})
+}
+
+// Targets that freeze are the last to be worked on: a Budget too short for them still gives the others.
+func TestCheckStallsDoNotHoldUpTheOthers(t *testing.T) {
+	e, p := newStall(t, dpitest.NameByAddress(stallName), dpitest.Silence, 16<<10, false)
+	p.Budget = 2500 * time.Millisecond
+	got := e.f.Check(ctx, []Target{stallSite, stallSite, stallSite, stallSite, {Site: "example.com"}}, p)
+	if len(got) == 5 || !slices.ContainsFunc(got, func(f Found) bool { return f.Site == "example.com" && f.Outcome == OutSelf }) {
+		t.Errorf("found %+v", got)
+	}
 }
 
 // A connection that is broken in the middle of the page is not a freeze, and not an open page either.

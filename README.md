@@ -26,7 +26,8 @@ a remote server, and a probe that measures which of them work on a given network
   page cannot show a freeze**: some paths carry the first 16 to 32 KB of a connection and drop the rest, and a page of a
   few kilobytes opens there although a large one would not, so `self` and `bypass` for such a target say that its page
   opens and nothing about large downloads. `stalls` is only said when another target, or one of three well-known pages,
-  has brought its 64 KiB on the same line; without that the target is left out. The ladder itself still counts the first
+  has brought its 64 KiB on the same line; without that the target is left out. Targets that freeze
+  are worked on after all the others. The ladder itself still counts the first
   answer as a win: live connections are not watched for a freeze. Tested against `dpitest`.
 - `cmd/mgprobe/` — the probe: one program for Windows, macOS and Linux, no installation and no administrator rights.
   It makes outgoing connections only, changes no setting of the machine and writes `Отчёт проверки сети.txt` beside

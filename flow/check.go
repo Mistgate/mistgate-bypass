@@ -86,13 +86,14 @@ var lineChecks = []string{
 //
 // A page is open when 64 KiB of it have come, or the whole of a shorter one. OutStalls is only said on a line that is
 // known to carry a large answer: another target, or one of a few well-known pages, has brought its 64 KiB. Without
-// that the target is left out. A target whose page is short opens on a path that stalls: nothing here can tell.
+// that the target is left out. Targets that freeze are worked on after all the others, so that a Budget they use up
+// leaves out only them. A target whose page is short opens on a path that stalls: nothing here can tell.
 //
 // When every target is OutAddressClosed, and the set has a control site for the country and others for the rest of the
 // world, they are fetched: if the country's opens and no other connects, the network allows only what is listed and
 // every target is OutAllowlist.
 //
-// It makes real connections to the names of the targets with a ClientHello cut as the strategies say: it is for a
+// It makes real connections to the names of the targets, and when one has frozen to lineChecks, with a ClientHello cut as the strategies say: it is for a
 // person who has asked for it, and for a network that is new. Progress hears of the targets that closed after all
 // the others have ended, because a closed target is not known to be closed or allowed-only before that.
 func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
@@ -138,40 +139,59 @@ func (f *Flows) Check(ctx context.Context, targets []Target, p Probe) []Found {
 	}
 	res := make([]Found, len(targets))
 	done := make([]bool, len(targets))
-	var wg sync.WaitGroup
-	todo := make(chan job)
-	for range checkWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range todo {
-				fd, ok := c.run(j)
-				if !ok {
-					continue
-				}
-				res[j.i], done[j.i] = fd, true
-				switch fd.Outcome {
-				case OutAddressClosed:
-					continue // reported below
-				case OutSelf, OutBypass:
-					if ctx.Err() == nil {
-						f.mem.learn(nm, j.mt, fd.Strategy, since)
+	work := func(n int, do func(i int) (Found, bool)) { // n jobs, checkWorkers at a time, in order
+		var wg sync.WaitGroup
+		todo := make(chan int)
+		for range checkWorkers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range todo {
+					fd, ok := do(i)
+					if !ok {
+						continue
 					}
+					j := jobs[i]
+					res[j.i], done[j.i] = fd, true
+					switch fd.Outcome {
+					case OutAddressClosed:
+						continue // reported below
+					case OutSelf, OutBypass:
+						if ctx.Err() == nil {
+							f.mem.learn(nm, j.mt, fd.Strategy, since)
+						}
+					}
+					report(fd)
 				}
-				report(fd)
-			}
-		}()
-	}
-feed:
-	for _, j := range jobs {
-		select {
-		case todo <- j:
-		case <-ctx.Done():
-			break feed
+			}()
 		}
+	feed:
+		for i := range n {
+			select {
+			case todo <- i:
+			case <-ctx.Done():
+				break feed
+			}
+		}
+		close(todo)
+		wg.Wait()
 	}
-	close(todo)
-	wg.Wait()
+	// A frozen page takes the longest to work on, some 6 s for each strategy, and what it means depends on the others:
+	// such targets wait until all the rest are done.
+	froze := make([][]netip.Addr, len(jobs))
+	work(len(jobs), func(i int) (Found, bool) {
+		fd, ok, addrs := c.run(jobs[i])
+		froze[i] = addrs
+		return fd, ok
+	})
+	if slices.ContainsFunc(froze, func(a []netip.Addr) bool { return a != nil }) && c.lineCarries() {
+		work(len(jobs), func(i int) (Found, bool) {
+			if froze[i] == nil {
+				return Found{}, false
+			}
+			return c.climb(jobs[i], froze[i], OutStalls)
+		})
+	}
 
 	closed := 0
 	for _, j := range jobs {
@@ -256,15 +276,11 @@ type checker struct {
 	set     *sets.Set
 	country string
 
-	lineMu  sync.Mutex  // one look at lineChecks at a time
 	carries atomic.Bool // an ordinary connection of this check has brought bodyProbe bytes
 }
 
-// lineCarries says whether the line is known to carry a large answer, and asks lineChecks if it is not. A refusal is
-// not kept: the next target asks again.
+// lineCarries says whether the line is known to carry a large answer, and asks lineChecks if it is not.
 func (c *checker) lineCarries() bool {
-	c.lineMu.Lock()
-	defer c.lineMu.Unlock()
 	for _, s := range lineChecks {
 		if c.carries.Load() || c.ctx.Err() != nil {
 			break
@@ -297,18 +313,21 @@ func (c *checker) resolve(host string) []netip.Addr {
 	return append(v4, v6...)[:min(2, len(v4)+len(v6))]
 }
 
-// run is the quick tier for one target. ok is false when the context ended before it was settled, or nothing can be
-// concluded.
-func (c *checker) run(j job) (fd Found, ok bool) {
-	found := func(outcome string, strategy int) (Found, bool) {
-		return Found{Target: j.t, Outcome: outcome, Strategy: strategy, At: c.f.mem.now()}, c.ctx.Err() == nil
-	}
+// found is a result for j; ok is false when the context has ended.
+func (c *checker) found(j job, outcome string, strategy int) (fd Found, ok bool) {
+	return Found{Target: j.t, Outcome: outcome, Strategy: strategy, At: c.f.mem.now()}, c.ctx.Err() == nil
+}
+
+// run is the quick tier for one target. ok is false when the context ended before it was settled, and when the page
+// began and froze on both ordinary connections: then frozen is where it was asked for, and climb is to follow.
+func (c *checker) run(j job) (fd Found, ok bool, frozen []netip.Addr) {
 	addrs := c.resolve(j.host)
 	if c.ctx.Err() != nil {
-		return Found{}, false
+		return Found{}, false, nil
 	}
 	if len(addrs) == 0 {
-		return found(OutNoAddress, 0)
+		fd, ok = c.found(j, OutNoAddress, 0)
+		return fd, ok, nil
 	}
 
 	var as [2]fetched // as it is
@@ -325,13 +344,22 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 	wg.Wait()
 	switch {
 	case c.ctx.Err() != nil:
-		return Found{}, false
+		return Found{}, false, nil
 	case as[0].opened && as[1].opened:
-		return found(OutSelf, 1)
+		fd, ok = c.found(j, OutSelf, 1)
 	case !as[0].connected && !as[1].connected:
-		return found(OutAddressClosed, 0)
+		fd, ok = c.found(j, OutAddressClosed, 0)
+	case as[0].stalled && as[1].stalled:
+		return Found{}, false, addrs
+	default:
+		fd, ok = c.climb(j, addrs, OutExhausted)
 	}
+	return fd, ok, nil
+}
 
+// climb tries the strategies of the set for one target; nothing is the outcome when none of them opens it.
+func (c *checker) climb(j job, addrs []netip.Addr, nothing string) (Found, bool) {
+	var wg sync.WaitGroup
 	for from := 0; from < len(j.cands) && c.ctx.Err() == nil; from += checkBatch {
 		batch := j.cands[from:min(from+checkBatch, len(j.cands))]
 		wins := make([]bool, len(batch))
@@ -352,7 +380,7 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 				sure = c.fetch(c.ctx, j.host, j.path, addrs, s).opened
 			}
 			if sure {
-				return found(OutBypass, s.Num)
+				return c.found(j, OutBypass, s.Num)
 			}
 			break // only the first one that opened it is asked to prove it
 		}
@@ -360,13 +388,7 @@ func (c *checker) run(j job) (fd Found, ok bool) {
 	if c.ctx.Err() != nil {
 		return Found{}, false
 	}
-	if as[0].stalled && as[1].stalled {
-		if !c.lineCarries() {
-			return Found{}, false // the line itself may be at fault
-		}
-		return found(OutStalls, 0)
-	}
-	return found(OutExhausted, 0)
+	return c.found(j, nothing, 0)
 }
 
 // allowlist says whether the network lets through only what it lists: the controls of the country open, and no
